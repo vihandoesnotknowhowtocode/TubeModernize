@@ -183,7 +183,7 @@
         totalResults:100000 // todo: make better
         entriesPerPage:[entries count] 
         startIndex:1 
-        nextURL:continuationToken 
+        nextURL:(continuationToken ? [TRContinuation initWithToken:continuationToken] : nil) 
         previousURL:nil
     ] autorelease];
     
@@ -257,7 +257,7 @@
         totalResults:totalResults
         entriesPerPage:[entries count] 
         startIndex:1 
-        nextURL:continuationToken 
+        nextURL:(continuationToken ? [TRContinuation initWithToken:continuationToken] : nil) 
         previousURL:nil
     ] autorelease];
     
@@ -320,7 +320,7 @@
         totalResults:totalResults // todo: make better
         entriesPerPage:[entries count] 
         startIndex:1 
-        nextURL:continuationToken 
+        nextURL:(continuationToken ? [TRContinuation initWithToken:continuationToken] : nil) 
         previousURL:nil
     ] autorelease];
     

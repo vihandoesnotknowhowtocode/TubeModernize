@@ -1,5 +1,6 @@
 #import "challengesolver-webview.h"
 #import "challengesolver-potokens.h"
+#include "TRChallengeSolverPolyfillProtocol.h"
 
 @implementation TRPOTokenSolver (WebView)
 - (void)webView:(UIWebView *)webView didFailLoadWithError:(NSError *)error {
@@ -21,6 +22,7 @@
                                                     encoding:NSUTF8StringEncoding
                                                         error:&error];
 
+        [NSURLProtocol registerClass:[TRChallengeSolverPolyfillProtocol class]];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.webView) return;
 
@@ -39,8 +41,6 @@
             }
 
             [window addSubview:self.webView];
-
-            self.userAgent = [self.webView stringByEvaluatingJavaScriptFromString:@"navigator.userAgent"];
 
             [self.webView loadHTMLString:html
                                 baseURL:[NSURL URLWithString:@"https://www.youtube.com"]];

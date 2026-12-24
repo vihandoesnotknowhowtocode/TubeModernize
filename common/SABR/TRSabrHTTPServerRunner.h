@@ -6,7 +6,7 @@
 
 @interface TRSabrHTTPServerRunner : NSObject {
     NSThread *thread;
-    BOOL isHTTPServerReady;
+    volatile BOOL isHTTPServerReady;
     BOOL isStopping;
 }
 @property (nonatomic, retain) TRSabrHTTPServer *httpServer;

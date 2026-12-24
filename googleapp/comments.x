@@ -4,6 +4,7 @@
 // Comment-related hooks for viewing and adding comments
 
 #import <Foundation/Foundation.h>
+#import <objc/message.h>
 #include "appheaders.h"
 #include "Translators/TRTranslators.h"
 #include "Translators/TRContinuation.h"
@@ -113,4 +114,26 @@
         %orig;
     }
 }
+%end
+
+// 2.2.0: YTCommentPageParser overrides -parseElement:error: and, before delegating to
+// YTPageParser, sends the body XML selectors (-childElementNamed:), which a JSON
+// dictionary doesn't implement ("unrecognized selector" -> crash when a video opens).
+// Hand dictionaries straight to the YTPageParser implementation (hooked in feeds.x).
+@interface YTCommentPageParser : NSObject
+-(id)parseElement:(id)body error:(NSError **)error;
+@end
+
+%hook YTCommentPageParser
+
+-(id)parseElement:(id)body error:(NSError **)error {
+    if ([body isKindOfClass:[NSDictionary class]]) {
+        struct objc_super sup;
+        sup.receiver = self;
+        sup.super_class = NSClassFromString(@"YTPageParser");
+        return ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(&sup, @selector(parseElement:error:), body, error);
+    }
+    return %orig;
+}
+
 %end

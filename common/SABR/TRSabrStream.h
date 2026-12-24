@@ -58,6 +58,7 @@ typedef NS_ENUM(NSInteger, TRSabrBufferingType) {
 @property (nonatomic, assign) BOOL isStreamBad;
 @property (nonatomic, retain) GTMOAuth2Authentication *authentication;
 @property (nonatomic, assign) BOOL isHTTPServerReady;
+@property (nonatomic, assign) int maxHeight; // asks the server for at most this resolution (0 = its choice)
 
 -(instancetype)initWithStreamUrl:(NSString*)streamURL ustreamConfig:(NSString*)ustreamConfig formats:(NSArray*)formats videoId:(NSString*)videoId;
 -(NSString*)createHLSRootManifest;

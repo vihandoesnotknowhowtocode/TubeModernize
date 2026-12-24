@@ -174,7 +174,7 @@
     }
   GIPWebViewController *webView = nil;
 
-  if ([version() characterAtIndex:0] == '1') {
+  if (isVersion1x()) {
       GIPResourceLoader *resourseLoader = [[[%c(GIPResourceLoader) alloc] initWithBundleName:@"GIPWebViewResources.bundle"] autorelease];
       webView = [[[%c(GIPWebViewController) alloc] initWithDelegate:nil loader:resourseLoader] autorelease];
   } else {
@@ -184,7 +184,7 @@
   [webView setToolbarColor:[UIColor backgroundDarkColor]];
   [webView loadURL:url];
 
-  if ([version() isEqualToString:@"2.0.0"]) {
+  if (isVersion2x() && TRHasIvar(self, l(@"delegate"))) {
       [(YTSettingsTableControllerDelegate*)[self valueForKey:l(@"delegate")] presentViewController:webView];
   } else {
       [self presentModalViewController:webView];

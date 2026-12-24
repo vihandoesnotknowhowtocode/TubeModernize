@@ -13,6 +13,8 @@ before-all::
 
 SUBPROJECTS += googleapp
 SUBPROJECTS += preferences
-# SUBPROJECTS += classicapp
-# SUBPROJECTS += captureapp
+SUBPROJECTS += classicapp
+SUBPROJECTS += clientsapp
+SUBPROJECTS += atstool
+SUBPROJECTS += captureapp
 include $(THEOS_MAKE_PATH)/aggregate.mk

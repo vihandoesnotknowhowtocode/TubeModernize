@@ -230,6 +230,7 @@
 }
 
 -(void)parseMP4Header:(NSData*)header {
+    self.rawHeader = [NSData dataWithData:header];
     [self parseSubMP4Header:header];
 
     self.isReadyForPlayback = YES;

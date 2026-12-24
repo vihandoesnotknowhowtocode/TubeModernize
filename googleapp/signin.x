@@ -1,11 +1,25 @@
 #include <Foundation/Foundation.h>
+#import "signinpolyfil.h"
 #import <CommonCrypto/CommonDigest.h>
 #include "appheaders.h"
 #include "general.h"
-#include "common/localizer.h"
 #include "Translators/TRJSONUtils.h"
 
 #import <execinfo.h>
+#import <objc/runtime.h>
+
+static void TRRestoreCookiesInto(id restored, NSDictionary *keychainItem) {
+    NSData *kd = [keychainItem objectForKey:(__bridge id)kSecValueData];
+    Class A = NSClassFromString(@"SSOLoginScopedAuthorization");
+    if (restored && kd && A) {
+      NSString *s = [[[NSString alloc] initWithData:kd encoding:4] autorelease];
+      NSDictionary *decoded = s ? [(id)A dictionaryWithResponseString:s] : nil;
+      id auth = [restored auth];
+      NSLog(@"[TubeReplacer] signin: restored identity (14.x): %lu stored field(s), auth=%@", (unsigned long)[decoded count], auth ? @"yes" : @"no");
+      if (auth && [decoded count] && [auth respondsToSelector:@selector(setParameters:)]) [auth setParameters:decoded];
+      if ([decoded[@"fullName"] length]) [restored setUserFullName:decoded[@"fullName"]];
+    } else NSLog(@"[TubeReplacer] signin: identity restore (14.x) gave %@ (data %lu bytes)", restored ? @"an identity" : @"nothing", (unsigned long)[kd length]);
+}
 
 %hook SSOIdentityPrivate
 -(void)requestAuthAdviceReauthenticating:(id)a3 callback:(void (^)(SSOAuthAdvice *, NSError*))callback {
@@ -46,6 +60,23 @@
   // }
 }
 
+// 12.x: same thing, with two extra arguments
+-(id)requestAuthAdviceReauthenticating:(id)a3 requestTrigger:(int)trigger service:(id)service callback:(void (^)(SSOAuthAdvice *, NSError*))callback {
+    NSLog(@"[TubeReplacer] signin: auth advice requested (email=%@)", [self userEmail]);
+    // the original returns an object (the pending request) that the caller retains: this must return one too (or nil), never garbage
+    if ([[self userEmail] length] != 0) return %orig;
+    SSOAuthAdvice *authAdvice = [%c(SSOAuthAdvice) alloc];
+    [authAdvice setValue:[NSURL URLWithString:@"https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https://m.youtube.com/ytscframe&app=m&hl=en&next=%2F&hl=en&flowName=WebLiteSignIn"] forKey:l(@"URI")];
+    [authAdvice setValue:@(2) forKey:l(@"adviceCode")];
+    [authAdvice setValue:@"ChIiEAiDoPbg0jIQ-tua6twzGCESAzAuMQ" forKey:l(@"clientState")];
+    [%c(SSOKeychain) setAuthAdviceState:@"ChIiEAiDoPbg0jIQ-tua6twzGCESAzAuMQ" error:nil];
+    // the real server answers asynchronously: answering inline starts the sign-in screen before the
+    // interface controller has stored the sign-in callback, so the screen finishes into nothing
+    void (^cb)(SSOAuthAdvice *, NSError *) = [callback copy];
+    dispatch_async(dispatch_get_main_queue(), ^{ cb(authAdvice, nil); [cb release]; });
+    return nil;
+}
+
 -(NSDictionary*)keychainItem
 {
   GTMOAuth2Authentication *auth = [self auth];
@@ -60,6 +91,13 @@
   return nil;
 }
 -(SSOIdentityPrivate*)initWithConfiguration:(id)configuration keychainItem:(NSDictionary*)keychainItem {
+  if (![self respondsToSelector:@selector(initWithConfiguration:)]) {
+    // 14.x: no plain initWithConfiguration: any more (the keychain item init builds its own authorization),
+    // so let the app restore the identity and then put the cookie fields back on its authorization
+    id restored = %orig;
+    TRRestoreCookiesInto(restored, keychainItem);
+    return restored;
+  }
   SSOIdentityPrivate *identity = [self initWithConfiguration:configuration];
   if ( identity )
   {
@@ -68,7 +106,8 @@
     {
       NSDictionary *decodedData = [%c(GTMOAuth2Authentication) dictionaryWithResponseString:[[NSString alloc] initWithData:keychainData encoding:4]];
       GTMOAuth2Authentication *auth = [identity auth];
-      [auth setParameters:decodedData]; // easiest way to do this
+      if ([auth respondsToSelector:@selector(setParameters:)]) [auth setParameters:decodedData];
+      else { Ivar piv = class_getInstanceVariable([auth class], "parameters_"); if (piv) object_setIvar(auth, piv, [decodedData mutableCopy]); }
       if ([decodedData[@"fullName"] length]) {
         [self setUserFullName:decodedData[@"fullName"]];
       }
@@ -90,6 +129,13 @@
     // objc_release(keychainData);
   }
   return identity;
+}
+
+// 15.x: the same restore with an extra logger argument
+-(SSOIdentityPrivate*)initWithConfiguration:(id)configuration keychainItem:(NSDictionary*)keychainItem logger:(id)logger {
+  id restored = %orig;
+  TRRestoreCookiesInto(restored, keychainItem);
+  return restored;
 }
 
 // -(void)requestResultsOfType:(id)type scopes:(id)scopes extraParameters:(id)extraParameters callback:(id)callback {
@@ -117,6 +163,11 @@
 %end
 
 %hook SSOService
+
+-(void)signInWithUIDelegate:(id)d callback:(id)cb {
+    NSLog(@"[TubeReplacer] signin: SSOService signInWithUIDelegate");
+    %orig;
+}
 
 - (void)requestProfileForIdentity:(SSOIdentityPrivate *)identity callback:(void (^)(id profile, NSError *error))callback {
 
@@ -222,6 +273,68 @@
 
 %end
 
+// The account list for the "Choose an account" page. m.youtube.com/getAccountSwitcherEndpoint first; when that answers with
+// an error page (seen on iOS 4.3: http 400 "Oops"), the same list from InnerTube's account/accounts_list, signed in with
+// the sign-in cookies and a SAPISIDHASH. The handler runs on the main thread.
+static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
+    long ts = (long)[[NSDate date] timeIntervalSince1970];
+    NSData *d = [[NSString stringWithFormat:@"%ld %@ %@", ts, sapisid, origin] dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t dg[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(d.bytes, (CC_LONG)d.length, dg);
+    NSMutableString *hex = [NSMutableString string];
+    for (int k = 0; k < CC_SHA1_DIGEST_LENGTH; k++) [hex appendFormat:@"%02x", dg[k]];
+    return [NSString stringWithFormat:@"SAPISIDHASH %ld_%@", ts, hex];
+}
+static BOOL TRLooksLikeJSON(NSData *d) {
+    const char *b = [d bytes];
+    for (NSUInteger k = 0; k < MIN([d length], (NSUInteger)16); k++) if (b[k] == '{') return YES;
+    return NO;
+}
+static void TRFetchAccountSwitcher(NSURLRequest *request, NSString *sapisid, void (^handler)(NSURLResponse *, NSData *, NSError *)) {
+    void (^h)(NSURLResponse *, NSData *, NSError *) = [handler copy];
+    NSURLRequest *req = [request copy];
+    NSString *sap = [sapisid copy];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+        NSHTTPURLResponse *resp = nil; NSError *err = nil;
+        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+        if (!err && (!TRLooksLikeJSON(data) || [resp statusCode] >= 400) && [sap length]) {
+            NSLog(@"[TubeReplacer] account switcher: http=%ld, asking account/accounts_list instead", (long)[resp statusCode]);
+            NSMutableURLRequest *r2 = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false"]];
+            [r2 setHTTPMethod:@"POST"];
+            NSDictionary *body = @{ @"context": @{ @"client": @{ @"clientName": @"WEB", @"clientVersion": @"2.20260623.01.00", @"hl": @"en" } }, @"requestType": @"ACCOUNTS_LIST_REQUEST_TYPE_CHANNEL_SWITCHER" };
+            [r2 setHTTPBody:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil]];
+            [r2 setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            [r2 setValue:[req valueForHTTPHeaderField:@"Cookie"] forHTTPHeaderField:@"Cookie"];
+            [r2 setValue:[req valueForHTTPHeaderField:@"User-Agent"] forHTTPHeaderField:@"User-Agent"];
+            [r2 setValue:TRSapisidHash(sap, @"https://www.youtube.com") forHTTPHeaderField:@"Authorization"];
+            [r2 setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+            [r2 setValue:@"https://www.youtube.com" forHTTPHeaderField:@"X-Origin"];
+            [r2 setValue:@"1" forHTTPHeaderField:@"X-YouTube-Client-Name"];
+            [r2 setValue:@"2.20260623.01.00" forHTTPHeaderField:@"X-YouTube-Client-Version"];
+            [r2 setValue:@"0" forHTTPHeaderField:@"X-Goog-AuthUser"];
+            NSHTTPURLResponse *resp2 = nil; NSError *err2 = nil;
+            NSData *d2 = [NSURLConnection sendSynchronousRequest:r2 returningResponse:&resp2 error:&err2];
+            NSLog(@"[TubeReplacer] account switcher: accounts_list http=%ld %lu bytes err=%@", (long)[resp2 statusCode], (unsigned long)[d2 length], err2);
+            if (d2 && TRLooksLikeJSON(d2)) {
+                // the page code reads data.actions[...]: wrap the InnerTube reply the same way
+                id j2 = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:nil];
+                if ([j2 isKindOfClass:[NSDictionary class]]) {
+                    NSData *wrapped = [NSJSONSerialization dataWithJSONObject:@{ @"data": j2 } options:0 error:nil];
+                    if (wrapped) { data = wrapped; resp = resp2; }
+                }
+            }
+        }
+        [data retain]; [resp retain]; [err retain];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            h(resp, data, err);
+            [data release]; [resp release]; [err release];
+            [h release]; [req release]; [sap release];
+        });
+        [pool drain];
+    });
+}
+
 %hook GTMOAuth2SignInInternal
 
 +(NSURL*)googleAuthorizationURL {
@@ -234,19 +347,39 @@
 
   NSString *cookieData = [NSString stringWithFormat:@"hideBrowserUpgradeBox=true; HSID=%@; SSID=%@; SAPISID=%@; __Secure-3PAPISID=%@; SID=%@", hsid,ssid,sapisid,sapisid,sid];
   [request setValue:cookieData forHTTPHeaderField:@"Cookie"];
+  // a current mobile browser: with the app's own (CFNetwork) agent, old iOS gets an upgrade page instead of the JSON
+  [request setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1" forHTTPHeaderField:@"User-Agent"];
 
-  [NSURLConnection sendAsynchronousRequest:request 
-                                      queue:[NSOperationQueue mainQueue] 
-                          completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+  TRFetchAccountSwitcher(request, sapisid, ^(NSURLResponse *response, NSData *data, NSError *error) {
       NSString *htmlString = @"";
       if (error) {
-          htmlString = [NSString stringWithFormat:[NSString stringWithFormat:@"<html><body>%@</body></html>", localizedStringForKeyTR(@"login.something_went_wrong")], error];
+          htmlString = [NSString stringWithFormat:@"<html><body>Something went wrong. %@", error];
           NSLog(@"Error: %@", error.localizedDescription);
       } else {
-          NSData *cleanData = [NSData dataWithBytes:([data bytes] + 5) length:([data length]-5)];
-          NSDictionary *json = [NSJSONSerialization JSONObjectWithData:cleanData options:NSJSONReadingMutableContainers error:nil];
+          // the reply starts with the )]}' guard: skip to the first '{'
+          NSData *cleanData = data;
+          const char *bytes = [data bytes];
+          for (NSUInteger i = 0; i < MIN([data length], (NSUInteger)16); i++) if (bytes[i] == '{') { cleanData = [data subdataWithRange:NSMakeRange(i, [data length] - i)]; break; }
+          NSError *jerr = nil;
+          NSDictionary *json = [NSJSONSerialization JSONObjectWithData:cleanData options:NSJSONReadingMutableContainers error:&jerr];
 
           NSArray *accounts = [TRJSONUtils arrayFromJSON:json keyPath:@"data.actions[0].getMultiPageMenuAction.menu.multiPageMenuRenderer.sections[0].accountSectionListRenderer.contents[0].accountItemSectionRenderer.contents"];
+          if (![accounts count] && json) {
+              // the layout moved: every accountItem anywhere in the reply
+              NSMutableArray *found = [NSMutableArray array];
+              NSMutableArray *stack = [NSMutableArray arrayWithObject:json];
+              while ([stack count]) {
+                  id n = [stack lastObject]; [stack removeLastObject];
+                  if ([n isKindOfClass:[NSArray class]]) { [stack addObjectsFromArray:n]; continue; }
+                  if (![n isKindOfClass:[NSDictionary class]]) continue;
+                  if ([n[@"accountItem"] isKindOfClass:[NSDictionary class]]) { [found insertObject:n atIndex:0]; continue; }
+                  [stack addObjectsFromArray:[n allValues]];
+              }
+              accounts = found;
+          }
+          NSString *head = [[[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN([data length], (NSUInteger)200))] encoding:NSUTF8StringEncoding] autorelease];
+          NSLog(@"[TubeReplacer] account switcher: http=%ld %lu bytes, %lu account(s)%@%@", (long)[(NSHTTPURLResponse *)response statusCode], (unsigned long)[data length], (unsigned long)[accounts count],
+                json ? @"" : [NSString stringWithFormat:@", not JSON (%@): %@", jerr, head], @"");
 
           // int index = -1;
           
@@ -257,6 +390,8 @@
               // index++;
 
               NSString *pageId = [TRJSONUtils stringFromJSON:account keyPath:@"accountItem.serviceEndpoint.selectActiveIdentityEndpoint.supportedTokens[0].pageIdToken.pageId"];
+              if (!pageId) for (id tk in ([TRJSONUtils arrayFromJSON:account keyPath:@"accountItem.serviceEndpoint.selectActiveIdentityEndpoint.supportedTokens"] ?: @[]))
+                  if ([tk isKindOfClass:[NSDictionary class]] && [tk[@"pageIdToken"] isKindOfClass:[NSDictionary class]] && tk[@"pageIdToken"][@"pageId"]) { pageId = tk[@"pageIdToken"][@"pageId"]; break; }
               if (!pageId) {
                 pageId = @"None";
               }
@@ -278,11 +413,10 @@
           }
           NSError *err = nil;
           NSString *baseHTML = [NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/account_selector.html" encoding:NSUTF8StringEncoding error:&err];
-          htmlString = [baseHTML stringByReplacingOccurrencesOfString:@"{{ login.select_account }}" withString:localizedStringForKeyTR(@"login.select_account")];
-          htmlString = [htmlString stringByReplacingOccurrencesOfString:@"{{ login.please_wait }}" withString:localizedStringForKeyTR(@"login.please_wait")];
-          htmlString = [htmlString stringByReplacingOccurrencesOfString:@"{{ SPECIAL_TUBEREPLACER_ACCOUNTS_FIELD }}" withString:allAccountsHTML];
+          htmlString = [baseHTML stringByReplacingOccurrencesOfString:@"{{ SPECIAL_TUBEREPLACER_ACCOUNTS_FIELD }}" withString:allAccountsHTML];
 
-          // htmlString = [htmlString stringByReplacingOccurrencesOfString:@"{{ SPECIAL_TUBEREPLACER_SIDCC_FIELD }}" withString:allAccountsHTML]; // hack!
+
+          htmlString = [htmlString stringByReplacingOccurrencesOfString:@"{{ SPECIAL_TUBEREPLACER_SIDCC_FIELD }}" withString:allAccountsHTML]; // hack!
         }
 
         // gets rid of some... problematic cookies for setting profile.
@@ -321,7 +455,7 @@
         // render
         UIWebView *webView = [(GTMOAuth2ViewControllerTouch*)[self delegate] webView];
         [webView loadHTMLString:htmlString baseURL:[NSURL URLWithString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]];
-  }];
+  });
 
   
 
@@ -435,7 +569,7 @@
           UIWebView *webView = [(GTMOAuth2ViewControllerTouch*)[self delegate] webView];
           if (![[[[webView request] URL] absoluteString] isEqualToString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]) {
             UIWebView *webView = [(GTMOAuth2ViewControllerTouch*)[self delegate] webView];
-            [webView loadHTMLString:localizedStringForKeyTR(@"login.loading") baseURL:[NSURL URLWithString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]];
+            [webView loadHTMLString:@"Loading..." baseURL:[NSURL URLWithString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]];
 
             // we haven't selected an account yet, lets go prompt the user for it
             [self generateSelectAccountPageWithSID:[sid value] hsid:[hsid value] ssid:[ssid value] sapisid:[sapisid value]];
@@ -497,6 +631,26 @@ requestOK: ; // i hate compilers, why is this semicolon needed
   [callback setError:error];
 
 done:
+  [self invokeCallback:callback];
+}
+
+// 12.x: the callback object is built by the caller
+-(void)authorizeRequest:(NSMutableURLRequest*)request callback:(id)callback {
+  GTMOAuth2Authentication *auth = [[self identity] auth];
+  int errorCode = 0;
+  NSURL *url = [request URL];
+  if (![self shouldAuthorizeAllRequests]) {
+    errorCode = -1004;
+    if ([[url scheme] caseInsensitiveCompare:@"https"]) goto fail;
+  }
+  for (NSString *pair in [[url query] componentsSeparatedByString:@"&"]) {
+    if ([pair isEqualToString:@"noauth=1"]) { [self invokeCallback:callback]; return; }
+  }
+  errorCode = -1001;
+  if ([auth authorizeNSRequest:&request]) { [self invokeCallback:callback]; return; }
+fail: ;
+  NSDictionary *userInfo = request ? [NSDictionary dictionaryWithObject:request forKey:@"request"] : nil;
+  [callback setError:[NSError errorWithDomain:@"com.google.sso" code:errorCode userInfo:userInfo]];
   [self invokeCallback:callback];
 }
 
@@ -698,9 +852,16 @@ done:
   }
   else
   {
-    httpFetcher = nil;
-    NSError *error = [NSError errorWithDomain:@"com.google.HTTPStatus" code:-1 userInfo:nil];
-    [%c(GTMOAuth2Authentication) invokeDelegate:delegate selector:didFinishSelector object:self object:0 object:error];
+    // 11.4x+: the app's fetcher refuses to start ("sign-in finished with HTTPStatus -1" and nothing signed in):
+    // fetch the page ourselves and hand the answer to the same completion method
+    NSLog(@"[TubeReplacer] signin: fetcher would not start, fetching the account page directly");
+    [request setHTTPShouldHandleCookies:NO];
+    id selfRef = [self retain];
+    [NSURLConnection sendAsynchronousRequest:request queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *resp, NSData *data, NSError *err) {
+      NSLog(@"[TubeReplacer] signin: direct account page http=%ld bytes=%lu err=%@", (long)([resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0), (unsigned long)[data length], err);
+      [selfRef tokenFetcher:httpFetcher finishedWithData:data error:err];
+      [selfRef release];
+    }];
   }
   return httpFetcher;
 }
@@ -790,6 +951,7 @@ done:
   NSDictionary *responseHeaders = [fetcher responseHeaders];
   NSString *contentType = [responseHeaders valueForKey:@"Content-Type"];
   BOOL isHTML = [contentType hasPrefix:@"text/html"];
+  if (!responseHeaders && [data length] > 1) { const char *b0 = (const char *)[data bytes]; isHTML = (b0[0] == '<' || b0[0] == '\n' || b0[0] == ' '); } // fetched directly: no headers
   int dataLen = [data length];
   if (!error)
   {
@@ -820,7 +982,7 @@ done:
 
             // I want to at least **try** to get a correct email & full name, so if we are on 2.0.0+, we will run this pain, since I want to do it synchronously. Otherwise, invalid@email.address will suffice.
             #if GOOGLE_APP
-            if ([version() characterAtIndex:0] != '1') {
+            if (!isVersion1x() || ![[[NSBundle mainBundle] bundleIdentifier] hasPrefix:@"com.google.ios.youtube1"] || [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.google.ios.youtubemusic"] || [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.google.ios.youtubekids"] || [[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.google.ios.youtubegaming"]) { // the old YouTube 1.x app has no account page; Studio / Music / Kids / Gaming 1.x do
               [self fillInTokenExtraDataWithParameters:params];
             } else {
                   [params setValue:@"invalid@email.address" forKey:@"userEmail"];
@@ -890,7 +1052,12 @@ done:
                 }
             }
 
-            [self setParameters:params];
+            if ([self respondsToSelector:@selector(setParameters:)]) {
+                [self setParameters:params];
+            } else {
+                Ivar piv = class_getInstanceVariable([self class], "parameters_");
+                if (piv) object_setIvar(self, piv, [params mutableCopy]);
+            }
             [params release];
 
             [self setExpiresIn:@100000000];
@@ -1139,7 +1306,9 @@ done:
 
 %end
 
+#import "../common/TRProcess.h"
 %ctor {
+  if (!TRIsAppProcess()) return;
   NSString *userAgent = [NSString stringWithFormat:@"%@/%@ (%@; U; CPU %@ %@ like Mac OS X; %@)",
     [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleIdentifier"],
     [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"],
@@ -1234,67 +1403,123 @@ done:
 %hook GTMOAuth2ViewControllerTouch
 
 -(void)viewWillAppear:(BOOL)unk {
-    [self setBrowserCookiesURL:[NSURL URLWithString:@"https://m.youtube.com/"]];
-    [self clearBrowserCookies];
-    [self setBrowserCookiesURL:[NSURL URLWithString:@"https://accounts.youtube.com/"]];
-    [self clearBrowserCookies];
-    [self setBrowserCookiesURL:[NSURL URLWithString:@"https://accounts.google.com/"]];
-    [self clearBrowserCookies]; // technically unneeded, it will clear in the %orig, but just for safety :)
+    NSArray *urls = @[@"https://m.youtube.com/", @"https://accounts.youtube.com/", @"https://accounts.google.com/"];
+
+    // Older GTM has -clearBrowserCookies; 2.2.0 renamed it -clearSpecifiedBrowserCookies
+    // (and calling a selector the class lacks aborts the app).
+    SEL clearSel = NULL;
+    if ([self respondsToSelector:NSSelectorFromString(@"clearBrowserCookies")])
+        clearSel = NSSelectorFromString(@"clearBrowserCookies");
+    else if ([self respondsToSelector:NSSelectorFromString(@"clearSpecifiedBrowserCookies")])
+        clearSel = NSSelectorFromString(@"clearSpecifiedBrowserCookies");
+
+    NSHTTPCookieStorage *storage = [NSHTTPCookieStorage sharedHTTPCookieStorage];
+    for (NSString *urlString in urls) {
+        NSURL *url = [NSURL URLWithString:urlString];
+        [self setBrowserCookiesURL:url];
+        if (clearSel) [self performSelector:clearSel];
+        // belt and braces: also drop whatever the shared store holds for that site
+        for (NSHTTPCookie *cookie in [[storage cookiesForURL:url] copy]) {
+            [storage deleteCookie:cookie];
+        }
+    }
     return %orig;
 }
 
+// From upstream (6b3b27d / e32c401 / 5388988): the sign-in page's polyfills and the face-scan bypass
 -(BOOL)webView:(UIWebView*)webView shouldStartLoadWithRequest:(NSURLRequest*)request navigationType:(UIWebViewNavigationType)navigationType
 {
-    // this is for the bloody face verification stuff. the team at google doesn't know how to properly fail if an OPTIONAL part of signin can't be done -_-
-
-    // Just say no!
+    // the optional face verification step does not fail gracefully on old WebKit: skip straight to where it returns to
     if ([[[request URL] host] isEqualToString:@"myaccount.google.com"] && [[[request URL] path] isEqualToString:@"/verification/selfie/precollection"]) {
         NSString *queryParamsFull = [[request URL] query];
-        NSLog(@"query param -> %@", queryParamsFull);
-        NSArray<NSString*> *queryParams = [queryParamsFull componentsSeparatedByString:@"&"];
-        for (NSString *param in queryParams) {
+        for (NSString *param in [queryParamsFull componentsSeparatedByString:@"&"]) {
             if ([param hasPrefix:@"return"]) {
-                NSArray<NSString*> *splitParam = [param componentsSeparatedByString:@"="];
-                NSMutableURLRequest *request = [[NSMutableURLRequest alloc] initWithURL:[NSURL URLWithString:URLDecode(splitParam[1])]];
-                [webView loadRequest:request];
+                NSArray *splitParam = [param componentsSeparatedByString:@"="];
+                if ([splitParam count] < 2) continue;
+                NSMutableURLRequest *r = [[[NSMutableURLRequest alloc] initWithURL:[NSURL URLWithString:URLDecode(splitParam[1])]] autorelease];
+                [webView loadRequest:r];
                 return NO;
             }
         }
     }
-
     return %orig;
 }
 
 - (void)webViewDidStartLoad:(UIWebView *)webView
 {
     %orig;
-
-    NSString *path = @"/Library/Application Support/TubeReplacer/signin_inject.js";
     NSError *error = nil;
-
-    NSString *js = [NSString stringWithContentsOfFile:path
-                                                encoding:NSUTF8StringEncoding
-                                                    error:&error];
-
-    if (error != nil) {
-        NSLog(@"an error occured while loading inject! -> %@", error);
-        // [path release];
-        return;
-    }
+    NSString *js = [NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/signin_inject.js" encoding:NSUTF8StringEncoding error:&error];
+    if (!js) { NSLog(@"[TubeReplacer] sign-in inject: %@", error); return; }
     [webView stringByEvaluatingJavaScriptFromString:js];
-    // [js release];
-    // [path release];
-
-
-    NSString *systemVersion = [[UIDevice currentDevice] systemVersion];
-    if ([systemVersion floatValue] < 6.0) {
-        NSString *path = @"/Library/Application Support/TubeReplacer/ios5signin_inject.js";
-        NSError *error = nil;
-
-        NSString *js = [NSString stringWithContentsOfFile:path
-                                                    encoding:NSUTF8StringEncoding
-                                                        error:&error];
-        [webView stringByEvaluatingJavaScriptFromString:js];
+    if ([[[UIDevice currentDevice] systemVersion] floatValue] < 6.0) {
+        // iOS 4 / 5 WebKit: the extra ES5/ES6 polyfills the sign-in page needs
+        NSString *js5 = [NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/ios5signin_inject.js" encoding:NSUTF8StringEncoding error:nil];
+        if (js5) [webView stringByEvaluatingJavaScriptFromString:js5];
     }
+    NSLog(@"[TubeReplacer] sign-in page: loading %@", [[[webView request] URL] absoluteString]);
+}
+- (void)webViewDidFinishLoad:(UIWebView *)webView {
+    %orig;
+    @try {
+        NSString *t = [webView stringByEvaluatingJavaScriptFromString:@"document.title + ' | ' + (document.body ? document.body.innerText.substring(0, 160).replace(/\\s+/g, ' ') : '')"];
+        NSLog(@"[TubeReplacer] sign-in page: finished %@ -> %@", [[[webView request] URL] absoluteString], t ?: @"-");
+    } @catch (NSException *e) {}
+}
+- (void)webView:(UIWebView *)webView didFailLoadWithError:(NSError *)error {
+    NSLog(@"[TubeReplacer] sign-in page: failed %@ (%@)", [[[webView request] URL] absoluteString], error);
+    %orig;
 }
 %end
+
+// Sign-in screens other than GTMOAuth2's (e.g. YouTube Music 1.10's SSOFastSetupSignInViewController) use their own UIWebView:
+// Google's current sign-in page needs the same polyfills there, or it spins forever on old WebKit. UIWebView's own frame-load
+// callbacks see every page, whoever the delegate is; also log each sign-in page load so a stuck page shows where it stopped.
+static BOOL TRIsGoogleSignInURL(NSURL *u) {
+    NSString *h = [[u host] lowercaseString];
+    return [h hasSuffix:@"accounts.google.com"] || [h hasSuffix:@"accounts.youtube.com"] || ([h hasSuffix:@"google.com"] && [[u path] hasPrefix:@"/signin"]);
+}
+static void TRInjectSignInPolyfills(UIWebView *wv, NSString *why) {
+    static NSString *js = nil, *js5 = nil; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        js = [[NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/signin_inject.js" encoding:NSUTF8StringEncoding error:nil] retain];
+        js5 = [[NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/ios5signin_inject.js" encoding:NSUTF8StringEncoding error:nil] retain];
+    });
+    if (js) [wv stringByEvaluatingJavaScriptFromString:js];
+    // the extra ES5/ES6 polyfills: needed by iOS 4 - 6, and by iOS 7 - 9 WebKit for today's sign-in scripts
+    if (js5 && [[[UIDevice currentDevice] systemVersion] floatValue] < 10.0) [wv stringByEvaluatingJavaScriptFromString:js5];
+    NSLog(@"[TubeReplacer] sign-in page: polyfills injected (%@, %@)", why, js ? @"ok" : @"inject file missing");
+}
+%group SignInWebViews
+%hook UIWebView
+- (void)webView:(id)view didCommitLoadForFrame:(id)frame {
+    %orig;
+    @try {
+        NSURL *u = [[self request] URL];
+        if (TRIsGoogleSignInURL(u)) { NSLog(@"[TubeReplacer] sign-in page: loading %@%@", [u host], [u path]); TRInjectSignInPolyfills((UIWebView *)self, @"commit"); }
+    } @catch (NSException *e) {}
+}
+- (void)webView:(id)view didFinishLoadForFrame:(id)frame {
+    %orig;
+    @try {
+        NSURL *u = [[self request] URL];
+        if (TRIsGoogleSignInURL(u)) {
+            NSString *t = [(UIWebView *)self stringByEvaluatingJavaScriptFromString:@"document.title + ' | ' + (document.body ? document.body.innerText.substring(0, 120).replace(/\\s+/g, ' ') : '')"];
+            NSLog(@"[TubeReplacer] sign-in page: finished %@%@ -> %@", [u host], [u path], t ?: @"-");
+        }
+    } @catch (NSException *e) {}
+}
+- (void)webView:(id)view didFailLoadWithError:(NSError *)error forFrame:(id)frame {
+    %orig;
+    @try { NSURL *u = [[self request] URL]; if (TRIsGoogleSignInURL(u)) NSLog(@"[TubeReplacer] sign-in page: failed %@%@ (%@)", [u host], [u path], error); } @catch (NSException *e) {}
+}
+%end
+%end
+%ctor {
+    if (!TRIsAppProcess()) return;
+    %init; // the file's ungrouped hooks (initialized implicitly before this %ctor existed)
+    Class wv = NSClassFromString(@"UIWebView");
+    if ([wv instancesRespondToSelector:@selector(webView:didCommitLoadForFrame:)] && [wv instancesRespondToSelector:@selector(webView:didFinishLoadForFrame:)]
+        && [wv instancesRespondToSelector:@selector(webView:didFailLoadWithError:forFrame:)]) { %init(SignInWebViews); }
+}
+

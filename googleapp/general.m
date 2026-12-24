@@ -1,3 +1,4 @@
+#import <objc/runtime.h>
 #import "general.h"
 #include <Foundation/Foundation.h>
 
@@ -29,8 +30,88 @@ NSString* localizedStringForKeyUILib(NSString *key) {
 
 
 // youtube has a built in version checker... but they changed the version checker name between versions.... soooooooo
+// Read from the app's Info.plist file itself, once: version spoofers change -[NSBundle infoDictionary] at run time (12.x reported as
+// 20.x got the 18.x+ "You" tab, the create button and 13.x's Activity tab), and every code path here depends on the real version.
 NSString* version() {
-  return [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"];
+  static NSString *v = nil;
+  if (!v) {
+    NSString *path = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:path];
+    id s = d[@"CFBundleShortVersionString"];
+    if (![s isKindOfClass:[NSString class]] || ![s length]) s = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"];
+    v = [s copy];
+  }
+  return v;
+}
+
+// All 2.x releases we know about share the 2.0.0 code paths.
+int majorVersion() {
+  // YouTube Music 1.x is built from the 10.x code base: give it the 10.x code paths, not the legacy 1.x app's
+  { NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if ([bid isEqualToString:@"com.google.ios.youtubemusic"] || [bid isEqualToString:@"com.google.ios.youtubekids"] || [bid isEqualToString:@"com.google.ios.youtubegaming"] || [bid isEqualToString:@"com.google.ios.youtubeunplugged"]) {
+      // 1.x / Kids / Gaming 1.x: the 10.x code base (Apiary transport). Music 2.x: built on the 12.x/13.x InnerTube service transport.
+      return NSClassFromString(@"YTBaseApiaryService") ? 10 : 13;
+    }
+  }
+  return (int)[version() integerValue];
+}
+
+bool isVersion1x() {
+  return majorVersion() == 1;
+}
+
+bool isVersion2x() {
+  NSString *v = version();
+  return [v isEqualToString:@"2.0.0"] || [v isEqualToString:@"2.1.0"] || [v isEqualToString:@"2.2.0"];
+}
+
+bool ytVideoSubtitlesNoStreamsInit() {
+  static int cached = -1;
+  if (cached < 0) {
+    SEL s = NSSelectorFromString(@"initWithID:title:description:uploaderDisplayName:uploaderChannelID:uploadedDate:publishedDate:duration:viewCount:likesCount:dislikesCount:ratingAllowed:state:thumbnailURLs:subtitlesTracksURL:commentsAllowed:commentsURL:commentsCountHint:relatedURL:claimed:monetized:monetizedCountries:listed:categoryLabel:categoryTerm:adultContent:editURL:paidContent:privateContent:videoPro:liveEventURL:currentViewers:");
+    cached = [NSClassFromString(@"YTVideo") instancesRespondToSelector:s] ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+bool ytVideoLacksStreamsInit() {
+  static int cached = -1;
+  if (cached < 0) {
+    SEL s = NSSelectorFromString(@"initWithID:title:description:uploaderDisplayName:uploaderChannelID:uploadedDate:publishedDate:duration:viewCount:likesCount:dislikesCount:ratingAllowed:state:thumbnailURLs:commentsAllowed:commentsURL:commentsCountHint:relatedURL:claimed:monetized:monetizedCountries:listed:categoryLabel:categoryTerm:adultContent:editURL:paidContent:privateContent:videoPro:liveEventURL:currentViewers:");
+    cached = [NSClassFromString(@"YTVideo") instancesRespondToSelector:s] ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+bool TRHasIvar(id obj, NSString *name) {
+  if (!obj || !name) return NO;
+  return class_getInstanceVariable([obj class], [name UTF8String]) != NULL;
+}
+
+bool legacyScreensAvailable() {
+  static int cached = -1;
+  if (cached < 0) {
+    cached = (NSClassFromString(@"YTVideosFeedController") != nil && NSClassFromString(@"YTGuideFeedController") != nil) ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+bool usesNewPlayerPipeline() {
+  static int cached = -1;
+  if (cached < 0) {
+    cached = (NSClassFromString(@"YTPlayerService") != nil && NSClassFromString(@"YTPBStreamingData") == nil) ? 1 : 0;
+  }
+  return cached == 1;
+}
+
+bool isSupportedVersion() {
+  NSString *v = version();
+  if (!v.length) return NO;
+  if (isVersion1x() || isVersion2x()) return YES;
+  // Versions covered by the InnerTube bridge (innertube.x). Version strings can carry a build
+  // number (10.11 reports "10.11.11546"), so match on prefixes / major version.
+  int major = majorVersion();
+  return [v hasPrefix:@"2.3."] || [v hasPrefix:@"2.9."] || major == 10 || major == 11 || major == 12 || major == 13 || major == 14;
 }
 
 // i want to kill you youtube, or apple for this
@@ -66,39 +147,43 @@ NSString *TRPackageVersion(NSString *packageID) {
     return nil;
 }
 
-NSString *URLDecode(NSString *string) {
-    if (!string) return nil;
+bool PreferencesBoolValue(NSDictionary* preferences, NSString *key, bool defaultValue) {
+    id value = [preferences objectForKey:key]; 
     
-    NSMutableString *result = [NSMutableString string];
-    NSUInteger length = [string length];
-    NSUInteger i = 0;
-    
-    while (i < length) {
-        unichar c = [string characterAtIndex:i];
-        if (c == '%' && i + 2 < length) {
-            // Try to parse the hex value
-            NSString *hexStr = [string substringWithRange:NSMakeRange(i + 1, 2)];
-            NSScanner *scanner = [NSScanner scannerWithString:hexStr];
-            unsigned int hexValue;
-            
-            if ([scanner scanHexInt:&hexValue]) {
-                [result appendFormat:@"%C", (unichar)hexValue];
-                i += 3; // Skip the '%' and the two hex digits
-            } else {
-                // If it's not a valid hex sequence, just add the '%'
-                [result appendString:@"%"];
-                i++;
-            }
-        } else if (c == '+') {
-            // '+' is decoded as space
-            [result appendString:@" "];
-            i++;
-        } else {
-            // Not encoded, add as is
-            [result appendFormat:@"%C", c];
-            i++;
-        }
+    if (value == nil || value == [NSNull null]) {
+        return defaultValue;
     }
     
-    return result;
+    return [value boolValue];
+}
+
+
+#undef NSLog
+#import "../common/TRFileLog.h"
+static TRFileLogState *gTRLogState = NULL;
+void TRLogf(NSString *format, ...) {
+    va_list args; va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    TRSyslogLine(msg);
+    @try {
+        static TRFileLogState *st = NULL;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ st = TRFileLogSetup(@"TubeReplacer.log", @[@"/var/mobile/Documents", @"/var/mobile", @"/var/tmp"], 300000); });
+        static NSString *app = nil;
+        if (!app) { NSString *rep = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"?"; NSString *v = version() ?: rep; app = [([rep isEqualToString:v] ? v : [NSString stringWithFormat:@"%@, reported as %@", v, rep]) copy]; }
+        NSData *line = [[NSString stringWithFormat:@"%@ [%@] %@\n", [NSDate date], app, msg] dataUsingEncoding:NSUTF8StringEncoding];
+        TRFileLogAppend(st, line);
+        gTRLogState = st;
+    } @catch (NSException *e) {}
+    [msg release];
+}
+void TRLogFlushNow(void) { TRFileLogFlushNow(gTRLogState); }
+
+NSString *URLDecode(NSString *string) {
+    if (!string) return nil;
+    // percent escapes are UTF-8 bytes: decode them as such (the upstream version decoded each byte as one character)
+    NSString *spaced = [string stringByReplacingOccurrencesOfString:@"+" withString:@" "];
+    NSString *r = [spaced stringByReplacingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    return r ?: spaced;
 }

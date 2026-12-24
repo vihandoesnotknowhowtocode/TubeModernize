@@ -1,2 +1,0 @@
-settings.quality.header = "Seletor de Qualidade";
-settings.quality.notes = "A seleção de qualidade pode ser ignorada caso nenhuma das qualidades escolhidas esteja disponível. Isso só se aplica a transmissões em alta qualidade (HQ).";

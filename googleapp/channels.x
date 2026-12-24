@@ -1,3 +1,4 @@
+#import <objc/runtime.h>
 // channels.x
 // TubeReplacer
 //
@@ -7,6 +8,7 @@
 #include "appheaders.h"
 #include "Translators/TRTranslators.h"
 #include "general.h"
+#import <objc/message.h>
 
 #pragma mark - Request Building
 
@@ -36,6 +38,8 @@
 
 #pragma mark - Request Dispatch
 
+extern void TRFetchChannelJSON(NSString *channelID, void (^cb)(NSDictionary *json));
+
 %hook YTGDataService
 
 -(void)makeChannelRequestWithID:(NSString*)channelId responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
@@ -47,6 +51,30 @@
         [self performResponseBlock:responseBlock response:cache];
     } else {
         NSLog(@"Channel cache miss!");
+        if (NSClassFromString(@"YTPBActivityListResponse")) {
+            // 2.3.x: fetch through the bridge (the app's own GData path never gets an answer)
+            id rb = [[responseBlock copy] autorelease], eb = [[errorBlock copy] autorelease];
+            TRFetchChannelJSON(channelId, ^(NSDictionary *json) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    id channel = nil;
+                    @try {
+                        if (json) {
+                            TRChannelTranslator *tr = [[[TRChannelTranslator alloc] init] autorelease];
+                            NSError *te = nil;
+                            channel = [tr translateJSON:json error:&te];
+                        }
+                        if (channel) {
+                            [[self channelCache] setValue:@100000 forKey:@"countLimit"];
+                            [self cacheChannel:channel];
+                            [self performResponseBlock:rb response:channel];
+                            return;
+                        }
+                    } @catch (NSException *e) { NSLog(@"[TubeReplacer] channel %@ failed: %@", channelId, e); }
+                    if (eb) ((void (^)(id))eb)([NSError errorWithDomain:@"TubeReplacer" code:310 userInfo:nil]);
+                });
+            });
+            return;
+        }
         id url = nil;
         if ([version() isEqualToString:@"1.0.0"] || [version() isEqualToString:@"1.0.1"]) {
             url = [%c(YTGDataRequest) requestForChannelWithID:channelId];
@@ -62,6 +90,95 @@
 }
 
 %end
+
+#pragma mark - Channel Banner (2.0 - 2.3)
+
+extern void TRFetchChannelBanner(NSString *channelID, void (^cb)(NSURL *url));
+static BOOL TRIs2xApp(void) { NSString *v = version(); return [v hasPrefix:@"2.0."] || [v hasPrefix:@"2.1."] || [v hasPrefix:@"2.2."] || [v hasPrefix:@"2.3."]; }
+
+%hook YTGDataService
+// the channel page's banner comes from the GData branding feed (gone): answer it with the banner of the web channel page
+-(void)makeBrandingRequestWithChannelID:(NSString *)channelId responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    if (!TRIs2xApp() || ![channelId length]) { %orig; return; }
+    id rb = [[responseBlock copy] autorelease], eb = [[errorBlock copy] autorelease];
+    TRFetchChannelBanner(channelId, ^(NSURL *url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id branding = nil;
+            @try {
+                Class bc = NSClassFromString(@"YTBranding");
+                if (url && [bc instancesRespondToSelector:@selector(initWithChannelBannerURL:)]) // 2.3.x
+                    branding = [[[bc alloc] performSelector:@selector(initWithChannelBannerURL:) withObject:url] autorelease];
+                else if (url && [bc instancesRespondToSelector:@selector(initWithWatermarkURL:bannerURL:bannerTargetURL:channelBannerURL:featuredPlaylistID:)]) // 2.0 - 2.2
+                    branding = [((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)([bc alloc], @selector(initWithWatermarkURL:bannerURL:bannerTargetURL:channelBannerURL:featuredPlaylistID:), nil, nil, nil, url, nil) autorelease];
+            } @catch (NSException *e) { NSLog(@"[TubeReplacer] channel banner: %@", e); }
+            if (branding) { [self performResponseBlock:rb response:branding]; return; }
+            if (eb) ((void (^)(id))eb)([NSError errorWithDomain:@"TubeReplacer" code:404 userInfo:nil]);
+        });
+    });
+}
+%end
+
+%hook YTImageService
+// 2.x: the banner image (a yt3 "fcrop64" link): the app's image loader fails on it (the header then hides the banner), so it is
+// loaded here and handed to the app's own response block
+-(void)makeImageRequestWithURL:(NSURL *)url responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    NSString *u = [url isKindOfClass:[NSURL class]] ? [url absoluteString] : nil;
+    if (!TRIs2xApp() || [u rangeOfString:@"fcrop64="].location == NSNotFound) { %orig; return; }
+    void (^rb)(id, BOOL) = [[responseBlock copy] autorelease];
+    void (^eb)(NSError *) = [[errorBlock copy] autorelease];
+    NSMutableURLRequest *rq = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:15];
+    [rq setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 6_1 like Mac OS X)" forHTTPHeaderField:@"User-Agent"];
+    [NSURLConnection sendAsynchronousRequest:rq queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *resp, NSData *d, NSError *err) {
+        UIImage *img = [d length] ? [UIImage imageWithData:d] : nil;
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+        NSLog(@"[TubeReplacer] channel banner image: http=%ld %lu bytes %@ err=%@", (long)code, (unsigned long)[d length], img ? NSStringFromCGSize(img.size) : @"(not an image)", err);
+        // the 2.x header draws the banner at about 3.64:1 and stretches whatever it gets: hand it a centre crop of that shape
+        // (a full 16:9 banner: its centre safe area, 1546x423 of 2560x1440)
+        if (img && img.size.width > 0 && img.size.height > 0) @try {
+            CGFloat W = img.size.width * img.scale, H = img.size.height * img.scale, want = 640.0 / 176.0;
+            CGRect cr;
+            if (W / H < 2.5) { CGFloat cw = W * 1546.0 / 2560.0, ch = H * 423.0 / 1440.0; cr = CGRectMake((W - cw) / 2, (H - ch) / 2, cw, ch); }
+            else if (W / H > want) { CGFloat cw = H * want; cr = CGRectMake((W - cw) / 2, 0, cw, H); }
+            else { CGFloat ch = W / want; cr = CGRectMake(0, (H - ch) / 2, W, ch); }
+            CGImageRef ci = CGImageCreateWithImageInRect(img.CGImage, CGRectIntegral(cr));
+            if (ci) { UIImage *c2 = [UIImage imageWithCGImage:ci scale:img.scale orientation:img.imageOrientation]; CGImageRelease(ci);
+                NSLog(@"[TubeReplacer] channel banner image: cropped %@ -> %@", NSStringFromCGSize(img.size), NSStringFromCGSize(c2.size)); img = c2; }
+        } @catch (NSException *e) {}
+        if (img && rb) rb(img, NO);
+        else if (eb) eb(err ?: [NSError errorWithDomain:@"TubeReplacer" code:code userInfo:nil]);
+    }];
+}
+%end
+
+#pragma mark - 2.x video cell action (three dots) button
+
+// 2.x: the ⋮ button on video cells is a small image button that the metadata view and the cell's own tap mostly win over.
+// Any touch within 22 pt of the button goes to the button.
+static UIView *TRActionButtonHit(UIView *cell, CGPoint p, UIEvent *ev) {
+    @try {
+        Ivar iv = class_getInstanceVariable([cell class], "_actionButton");
+        UIButton *b = iv ? object_getIvar(cell, iv) : nil;
+        if (![b isKindOfClass:[UIButton class]] || b.hidden || b.alpha < 0.05 || !b.userInteractionEnabled || !b.window) return nil;
+        CGRect r = CGRectInset([b convertRect:b.bounds toView:cell], -22, -22);
+        if (CGRectContainsPoint(r, p)) return b;
+    } @catch (NSException *e) {}
+    return nil;
+}
+%group ActionButton2x
+%hook YTBaseVideoCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%hook YTBaseCompactVideoCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%hook YTBaseVideoCollectionViewCell
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)ev { if (TRIs2xApp()) { UIView *b = TRActionButtonHit((UIView *)self, p, ev); if (b) return b; } return %orig; }
+%end
+%end
+%ctor {
+    %init; // the file's ungrouped hooks
+    if (TRIs2xApp() && NSClassFromString(@"YTBaseVideoCell") && NSClassFromString(@"YTBaseCompactVideoCell") && NSClassFromString(@"YTBaseVideoCollectionViewCell")) { %init(ActionButton2x); }
+}
 
 #pragma mark - Channel Parsing
 
@@ -230,6 +347,167 @@
     } else {
         return %orig;
     }
+}
+
+%end
+
+#pragma mark - "Add channels" (the 1.x channel store): recommended channels
+
+// The guide's "Add channels" entry asks the long-gone GData users/default/suggestion?type=channel feed. Answer it with the
+// channels behind the videos YouTube recommends now (the home feed, signed in when possible; trending tops it up), as the
+// app's own YTChannel entries.
+extern void TRPostInnerTubeShared(NSString *endpoint, NSDictionary *body, void (^cb)(NSDictionary *json, NSInteger code, NSError *err));
+
+static NSString *TRCSText(id t) {
+    if ([t isKindOfClass:[NSString class]]) return t;
+    if (![t isKindOfClass:[NSDictionary class]]) return nil;
+    if ([t[@"simpleText"] isKindOfClass:[NSString class]]) return t[@"simpleText"];
+    if ([t[@"content"] isKindOfClass:[NSString class]]) return t[@"content"];
+    if ([t[@"runs"] isKindOfClass:[NSArray class]] && [t[@"runs"] count] && [t[@"runs"][0] isKindOfClass:[NSDictionary class]]) return t[@"runs"][0][@"text"];
+    return nil;
+}
+static NSString *TRCSBrowseId(id e) {
+    if (![e isKindOfClass:[NSDictionary class]]) return nil;
+    if ([e[@"innertubeCommand"] isKindOfClass:[NSDictionary class]]) e = e[@"innertubeCommand"];
+    id b = [e[@"browseEndpoint"] isKindOfClass:[NSDictionary class]] ? e[@"browseEndpoint"][@"browseId"] : nil;
+    return [b isKindOfClass:[NSString class]] && [b hasPrefix:@"UC"] ? b : nil;
+}
+static NSString *TRCSThumb(id node, int depth) {
+    if (depth < 0) return nil;
+    if ([node isKindOfClass:[NSArray class]]) { for (id v in node) { NSString *s = TRCSThumb(v, depth - 1); if (s) return s; } return nil; }
+    if (![node isKindOfClass:[NSDictionary class]]) return nil;
+    for (NSString *k in @[@"thumbnails", @"sources"]) {
+        NSArray *a = node[k];
+        if ([a isKindOfClass:[NSArray class]] && [a count] && [[a lastObject] isKindOfClass:[NSDictionary class]]) {
+            NSString *u = [a lastObject][@"url"];
+            if ([u isKindOfClass:[NSString class]] && [u length]) return [u hasPrefix:@"//"] ? [@"https:" stringByAppendingString:u] : u;
+        }
+    }
+    for (id v in [node allValues]) { NSString *s = TRCSThumb(v, depth - 1); if (s) return s; }
+    return nil;
+}
+// one entry per video: its channel (id from the owner link, name from the byline, picture from the channel avatar)
+static void TRCSCollect(id node, NSMutableArray *out, NSMutableSet *seen) {
+    if ([node isKindOfClass:[NSArray class]]) { for (id v in node) TRCSCollect(v, out, seen); return; }
+    if (![node isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *d = node;
+    if ([d[@"channelRenderer"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *c = d[@"channelRenderer"];
+        NSString *cid = [c[@"channelId"] isKindOfClass:[NSString class]] ? c[@"channelId"] : nil;
+        NSString *name = TRCSText(c[@"title"]);
+        if ([cid length] && [name length] && ![seen containsObject:cid]) {
+            [seen addObject:cid];
+            [out addObject:@{ @"id": cid, @"name": name, @"thumb": TRCSThumb(c[@"thumbnail"], 3) ?: @"" }];
+        }
+        return;
+    }
+    NSDictionary *v = nil;
+    for (NSString *k in @[@"videoRenderer", @"compactVideoRenderer", @"gridVideoRenderer", @"videoWithContextRenderer"]) if ([d[k] isKindOfClass:[NSDictionary class]]) { v = d[k]; break; }
+    if (v) {
+        NSString *cid = nil, *name = nil;
+        for (NSString *k in @[@"ownerText", @"longBylineText", @"shortBylineText"]) {
+            NSArray *runs = [v[k] isKindOfClass:[NSDictionary class]] ? v[k][@"runs"] : nil;
+            for (NSDictionary *r in ([runs isKindOfClass:[NSArray class]] ? runs : @[])) {
+                if (![r isKindOfClass:[NSDictionary class]]) continue;
+                NSString *b = TRCSBrowseId(r[@"navigationEndpoint"]);
+                if (b) { cid = b; name = r[@"text"]; break; }
+            }
+            if (cid) break;
+        }
+        if (!cid) cid = TRCSBrowseId([v[@"channelThumbnail"] isKindOfClass:[NSDictionary class]] ? v[@"channelThumbnail"][@"channelThumbnailWithLinkRenderer"][@"navigationEndpoint"] : nil);
+        if (!name) name = TRCSText(v[@"shortBylineText"]) ?: TRCSText(v[@"longBylineText"]);
+        if ([cid length] && [name length] && ![seen containsObject:cid]) {
+            [seen addObject:cid];
+            NSString *thumb = TRCSThumb(v[@"channelThumbnailSupportedRenderers"] ?: v[@"channelThumbnail"], 6);
+            [out addObject:@{ @"id": cid, @"name": name, @"thumb": thumb ?: @"" }];
+        }
+        return;
+    }
+    if ([d[@"lockupViewModel"] isKindOfClass:[NSDictionary class]]) {
+        // the newer lockups: the avatar's tap goes to the channel, the first metadata row names it
+        NSDictionary *lv = d[@"lockupViewModel"];
+        NSString *cid = nil, *name = nil, *thumb = nil;
+        NSMutableArray *st = [NSMutableArray arrayWithObject:lv];
+        while ([st count] && !(cid && name)) {
+            id n = [st lastObject]; [st removeLastObject];
+            if ([n isKindOfClass:[NSArray class]]) { [st addObjectsFromArray:n]; continue; }
+            if (![n isKindOfClass:[NSDictionary class]]) continue;
+            if (!cid && [n[@"avatarViewModel"] isKindOfClass:[NSDictionary class]]) thumb = TRCSThumb(n[@"avatarViewModel"], 4);
+            if (!cid) { NSString *b = TRCSBrowseId(n[@"onTap"]) ?: TRCSBrowseId(n[@"rendererContext"] ? n[@"rendererContext"][@"commandContext"][@"onTap"] : nil); if (b) cid = b; }
+            if (!name && [n[@"metadataRows"] isKindOfClass:[NSArray class]] && [n[@"metadataRows"] count]) {
+                NSArray *parts = [n[@"metadataRows"][0] isKindOfClass:[NSDictionary class]] ? n[@"metadataRows"][0][@"metadataParts"] : nil;
+                if ([parts isKindOfClass:[NSArray class]] && [parts count]) name = TRCSText([parts[0] isKindOfClass:[NSDictionary class]] ? parts[0][@"text"] : nil);
+            }
+            [st addObjectsFromArray:[n allValues]];
+        }
+        if ([cid length] && [name length] && ![seen containsObject:cid]) {
+            [seen addObject:cid];
+            [out addObject:@{ @"id": cid, @"name": name, @"thumb": thumb ?: @"" }];
+        }
+        return;
+    }
+    for (id x in [d allValues]) TRCSCollect(x, out, seen);
+}
+
+static id TRCSMakeChannel(NSDictionary *c) {
+    Class cls = NSClassFromString(@"YTChannel");
+    id ch = [cls alloc];
+    NSURL *th = [c[@"thumb"] length] ? [NSURL URLWithString:c[@"thumb"]] : nil;
+    SEL s3 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:paidContent:parentChannelURLs:);
+    SEL s2 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:paidContent:);
+    SEL s1 = @selector(initWithDisplayName:channelID:summary:updated:videoCount:thumbnailURL:subscribersCount:);
+    if ([cls instancesRespondToSelector:s3])
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL, id))objc_msgSend)(ch, s3, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL, NO, nil) autorelease];
+    if ([cls instancesRespondToSelector:s2])
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long, BOOL))objc_msgSend)(ch, s2, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL, NO) autorelease];
+    if ([cls instancesRespondToSelector:s1])
+        return [((id (*)(id, SEL, id, id, id, id, unsigned long long, id, unsigned long long))objc_msgSend)(ch, s1, c[@"name"], c[@"id"], @"", [NSDate date], 0ULL, th, 0ULL) autorelease];
+    [ch release];
+    return nil;
+}
+
+%hook YTGDataService
+
+- (void)makeMyChannelRecommendationsRequest:(id)request responseBlock:(id)responseBlock errorBlock:(id)errorBlock {
+    id rb = [responseBlock copy], eb = [errorBlock copy], me = [self retain];
+    NSMutableArray *found = [[NSMutableArray alloc] init];
+    NSMutableSet *seen = [[NSMutableSet alloc] init];
+    void (^finish)(void) = [^{
+        NSMutableArray *entries = [NSMutableArray array];
+        for (NSDictionary *c in found) { id ch = TRCSMakeChannel(c); if (ch) [entries addObject:ch]; if ([entries count] >= 40) break; }
+        NSLog(@"[TubeReplacer] channel store: %lu recommended channel(s)", (unsigned long)[entries count]);
+        id page = nil;
+        Class pageCls = NSClassFromString(@"YTPage");
+        SEL pageSel = @selector(initWithEntries:totalResults:entriesPerPage:startIndex:nextURL:previousURL:);
+        SEL pageTokSel = @selector(initWithEntries:totalResults:entriesPerPage:nextToken:previousToken:);
+        if ([pageCls instancesRespondToSelector:pageSel])
+            page = [((id (*)(id, SEL, id, unsigned, unsigned, unsigned, id, id))objc_msgSend)([pageCls alloc], pageSel, entries, (unsigned)[entries count], (unsigned)MAX([entries count], 1u), 1u, nil, nil) autorelease];
+        else if ([pageCls instancesRespondToSelector:pageTokSel])
+            page = [((id (*)(id, SEL, id, unsigned, unsigned, id, id))objc_msgSend)([pageCls alloc], pageTokSel, entries, (unsigned)[entries count], (unsigned)MAX([entries count], 1u), nil, nil) autorelease];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (page) ((void (*)(id, SEL, id, id))objc_msgSend)(me, @selector(performResponseBlock:response:), rb, page);
+            else ((void (*)(id, SEL, id, id))objc_msgSend)(me, NSSelectorFromString(@"performErrorBlock:error:"), eb, [NSError errorWithDomain:@"TubeReplacer" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"No channels." }]);
+            [rb release]; [eb release]; [me release]; [found release]; [seen release];
+        });
+    } copy];
+    TRPostInnerTubeShared(@"browse", @{ @"browseId": @"FEwhat_to_watch" }, ^(NSDictionary *home, NSInteger code, NSError *err) {
+        TRCSCollect(home[@"contents"], found, seen);
+        NSLog(@"[TubeReplacer] channel store: home http=%ld -> %lu channel(s)", (long)code, (unsigned long)[found count]);
+        if ([found count] >= 20) { finish(); [finish release]; return; }
+        // signed out (or an empty home): popular channels per topic from channel search, the way the store grouped them
+        __block void (^next)(NSUInteger) = nil;
+        NSArray *topics = @[@"music", @"gaming", @"comedy", @"news", @"sports", @"science", @"animation", @"cooking"];
+        next = [^(NSUInteger i) {
+            if (i >= [topics count] || [found count] >= 40) { finish(); [finish release]; [next release]; return; }
+            TRPostInnerTubeShared(@"search", @{ @"query": topics[i], @"params": @"EgIQAg==" }, ^(NSDictionary *sj, NSInteger code2, NSError *err2) {
+                NSUInteger before = [found count];
+                TRCSCollect(sj[@"contents"], found, seen);
+                NSLog(@"[TubeReplacer] channel store: + \"%@\" channels http=%ld -> %lu", topics[i], (long)code2, (unsigned long)([found count] - before));
+                next(i + 1);
+            });
+        } copy];
+        next(0);
+    });
 }
 
 %end

@@ -1,7 +1,7 @@
 #include <Foundation/Foundation.h>
 #include "appheaders.h"
 #include "general.h"
-#include "common/localizer.h"
+#import <objc/message.h>
 
 // -[YTCategoryParser parseElement:error:]
 // -[YTGuideFeedController handleEntries: is where categories are requested
@@ -26,13 +26,14 @@
 
 @interface YTGuideFeedController (TubeReplacer)
 -(void)addCategories;
--(void)addCategoryTerm:(NSString*)term toArray:(NSMutableArray*)categories enabledByDefault:(BOOL)enabledByDefault;
+-(void)tr_requestSubscriptionsWithRequest:(id)request service:(id)gDataService;
+-(void)addCategoryTerm:(NSString*)term defaultLabel:(NSString*)defaultLabel toArray:(NSMutableArray*)categories enabledByDefault:(BOOL)enabledByDefault;
 @end
 
 %hook YTGuideFeedController
 
 %new
--(void)addCategoryTerm:(NSString*)term toArray:(NSMutableArray*)categories enabledByDefault:(BOOL)enabledByDefault {
+-(void)addCategoryTerm:(NSString*)term defaultLabel:(NSString*)defaultLabel toArray:(NSMutableArray*)categories enabledByDefault:(BOOL)enabledByDefault {
 	NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
 	NSArray *browsableCountries = @[@"ar", @"au", @"bd", @"be", @"bg", @"br", @"ca", @"cl", @"co", @"cz", @"de", @"dk", @"dz", @"ee", @"eg", @"es", @"et", @"fi", @"fr", @"gb", @"gr", @"hk", @"hr", @"hu", @"id", @"ie", @"il", @"in", @"ir", @"is", @"it", @"jo", @"jp", @"ke", @"kr", @"lt", @"lv", @"ma", @"mx", @"my", @"ng", @"nl", @"no", @"nz", @"ph", @"pk", @"pl", @"pt", @"ro", @"rs", @"ru", @"sa", @"se", @"sg", @"si", @"sk", @"th", @"tn", @"tr", @"tw", @"tz", @"ua", @"ug", @"us", @"vn", @"ye", @"za"];
 	if (![preferences[[NSString stringWithFormat:@"%@BrowseId", term]] isEqualToString:@""] && (enabledByDefault || preferences[[NSString stringWithFormat:@"%@BrowseId", term]])) {
@@ -41,7 +42,7 @@
 						[categories addObject:[[[%c(YTCategory) alloc] initWithTerm:term label:preferences[[NSString stringWithFormat:@"%@Name", term]] browsableCountries:browsableCountries] autorelease]];
 			}
 		} else {
-			[categories addObject:[[[%c(YTCategory) alloc] initWithTerm:term label:localizedStringForKeyTR([NSString stringWithFormat:@"category.%@_name", [term lowercaseString]]) browsableCountries:browsableCountries] autorelease]];
+			[categories addObject:[[[%c(YTCategory) alloc] initWithTerm:term label:defaultLabel browsableCountries:browsableCountries] autorelease]];
 		}
 	}
 }
@@ -51,21 +52,21 @@
 	NSMutableArray *categories = [NSMutableArray array];
 	
 	// TODO: The category fetching relies on the language being set correctly to have them all be translated correctly, we should move this 
-	[self addCategoryTerm:@"Film"          toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Autos"         toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Music"         toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Animals"       toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Sports"        toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Travel"        toArray:categories enabledByDefault:NO];
-	[self addCategoryTerm:@"Games"         toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Comedy"        toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"People"        toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"News"          toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Entertainment" toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Education"     toArray:categories enabledByDefault:NO];
-	[self addCategoryTerm:@"Howto"         toArray:categories enabledByDefault:YES];
-	[self addCategoryTerm:@"Nonprofit"     toArray:categories enabledByDefault:NO];
-	[self addCategoryTerm:@"Tech"          toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Film"          defaultLabel:@"Film & Animation"      toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Autos"         defaultLabel:@"Autos & Vehicles"      toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Music"         defaultLabel:@"Music"                 toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Animals"       defaultLabel:@"Pets & Animals"        toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Sports"        defaultLabel:@"Sports"                toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Travel"        defaultLabel:@"Travel"                toArray:categories enabledByDefault:NO];
+	[self addCategoryTerm:@"Games"         defaultLabel:@"Gaming"                toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Comedy"        defaultLabel:@"Comedy"                toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"People"        defaultLabel:@"People & Blogs"        toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"News"          defaultLabel:@"News & Politics"       toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Entertainment" defaultLabel:@"Entertainment"         toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Education"     defaultLabel:@"Education"             toArray:categories enabledByDefault:NO];
+	[self addCategoryTerm:@"Howto"         defaultLabel:@"Howto & Style"         toArray:categories enabledByDefault:YES];
+	[self addCategoryTerm:@"Nonprofit"     defaultLabel:@"Nonprofits & Activism" toArray:categories enabledByDefault:NO];
+	[self addCategoryTerm:@"Tech"          defaultLabel:@"Science & Technology"  toArray:categories enabledByDefault:YES];
 
 	[self handleEntries:categories];
 	NSLog(@"categoriesCount_ = %@", [self valueForKey:l(@"categoriesCount")]);
@@ -154,4 +155,46 @@
 		[self addCategories];
 	}
 }
+
+// 2.2.0
+// The stock implementation asks the (dead) GData server for the category list and
+// the response never arrives, leaving the guide empty. Replace it with the same
+// behaviour the 2.0.0 hook had: only request subscriptions (when signed in) and
+// provide the category list locally via -addCategories.
+-(void)authenticationDidChange:(id)authentication withParams:(id)params
+{
+	[self setValue:@(authentication != nil) forKey:@"_isAuthenticated"];
+	[self reset];
+
+	if (authentication) {
+		id accountEntry = [self valueForKey:@"_accountEntry"];
+		[accountEntry setAccessibilityLabel:localizedStringForKey(@"guide.account_loggedin.access")];
+
+		id factory, gDataService;
+		if (TRHasIvar(self, @"_services")) { // 2.2.0
+			id services = [self valueForKey:@"_services"];
+			factory = [services performSelector:NSSelectorFromString(@"GDataRequestFactory")];
+			gDataService = [services performSelector:NSSelectorFromString(@"gDataService")];
+		} else { // 2.1.0 keeps them directly on the controller
+			factory = [self valueForKey:@"_GDataRequestFactory"];
+			gDataService = [self valueForKey:@"_GDataService"];
+		}
+		id request = [factory performSelector:NSSelectorFromString(@"requestForMySubscriptionsWithAuth:") withObject:authentication];
+		[self tr_requestSubscriptionsWithRequest:request service:gDataService];
+	} else {
+		[self addCategories];
+	}
+}
+
+%new
+-(void)tr_requestSubscriptionsWithRequest:(id)request service:(id)gDataService
+{
+	Class dsClass = NSClassFromString(@"YTGDataFeedControllerDataSource");
+	SEL initSel = NSSelectorFromString(@"initWithService:request:serviceSelector:");
+	id (*initFn)(id, SEL, id, id, SEL) = (id (*)(id, SEL, id, id, SEL))objc_msgSend;
+	id ds = initFn([dsClass alloc], initSel, gDataService, request, @selector(makeMySubscriptionsRequest:responseBlock:errorBlock:));
+	[self performSelector:NSSelectorFromString(@"makeRequestFromSource:") withObject:ds];
+	[ds release];
+}
+
 %end

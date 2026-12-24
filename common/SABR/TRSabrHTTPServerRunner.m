@@ -60,9 +60,9 @@
 
     thread = [[NSThread alloc] initWithTarget:self selector:@selector(startWebServerOnThread) object:nil];
     [thread start];
-    while (!isHTTPServerReady) { // block to prevent handing URL before we have a working HTTP server
-        ;;
-    }
+    // block to prevent handing URL before we have a working HTTP server (volatile + bounded: the optimiser
+    // hoisted the read and the main thread spun forever)
+    for (int i = 0; !isHTTPServerReady && i < 2000; i++) [NSThread sleepForTimeInterval:0.005];
 }
 
 // -(void)restart {

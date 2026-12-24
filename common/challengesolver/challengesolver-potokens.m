@@ -22,13 +22,11 @@
 
     if (error) {
         NSLog(@"[TubeReplacer] POToken descrambled challenge json decode failed!");
-        self.errorAlert(localizedStringForKeyTR(@"botguard.scrambled_json_fail"));
         return;
     }
 
     if (![json isKindOfClass:[NSArray class]]) {
         NSLog(@"[TubeReplacer] POToken descrambled challenge json not an array");
-        self.errorAlert(localizedStringForKeyTR(@"botguard.scrambled_json_fail"));
         return;
     }
 
@@ -173,6 +171,9 @@
         // mint a POToken
         token = [self mintPOTokenWithData:contentBinding];
     } else {
+        // no integrity token: the server's websafe fallback token if we have one, else a cold start
+        extern NSString *TRWebsafeFallbackToken;
+        if (TRWebsafeFallbackToken) return TRWebsafeFallbackToken;
         // mint a coldstart
         token = [TRPOTokenSolver generateColdStartTokenWithContent:contentBinding clientState:1];
         if (self.isPOTokenEngineStarting) {

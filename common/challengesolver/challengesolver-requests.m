@@ -13,11 +13,20 @@
     NSMutableURLRequest *request = [[NSMutableURLRequest alloc] initWithURL:url];
 
     [request setHTTPMethod:@"POST"];
-    [request setHTTPBody:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil]]; // does requestKey ever change?
-    [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+    BOOL positional = [method isEqualToString:@"GenerateIT"] && body[@"request_key"] && body[@"botguard_response"];
+    if (positional) {
+        // the web player's own wire format: a positional array, application/json+protobuf
+        [request setHTTPBody:[NSJSONSerialization dataWithJSONObject:@[body[@"request_key"], body[@"botguard_response"]] options:0 error:nil]];
+        [request setValue:@"application/json+protobuf" forHTTPHeaderField:@"content-type"];
+        [request setValue:@"https://www.youtube.com" forHTTPHeaderField:@"origin"];
+        [request setValue:@"https://www.youtube.com/" forHTTPHeaderField:@"referer"];
+    } else {
+        [request setHTTPBody:[NSJSONSerialization dataWithJSONObject:body options:0 error:nil]]; // does requestKey ever change?
+        [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
+    }
     [request setValue:@"AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw" forHTTPHeaderField:@"x-goog-api-key"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"x-user-agent"];
-    [request setValue:self.userAgent forHTTPHeaderField:@"OV-User-Agent"];
+    [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"OV-User-Agent"];
 
     // GTMHTTPFetcher *fetcher = [NSClassFromString(@"GTMHTTPFetcher") fetcherWithRequest:request];
     // [fetcher setAuthorizer:auth];
@@ -34,14 +43,19 @@
                         error:&error];
             if (error) {
                 NSLog(@"[TubeReplacer] POToken challenge json decode failed!");
-                self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
                 callback(nil, error);
                 return;
             }
 
+            if (positional && [(id)json isKindOfClass:[NSArray class]]) {
+                NSArray *a = (NSArray *)json;
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                NSArray *names = @[@"integrityToken", @"estimatedTtlSecs", @"mintRefreshThreshold", @"websafeFallbackToken"];
+                for (NSUInteger i = 0; i < [a count] && i < [names count]; i++) if (![a[i] isKindOfClass:[NSNull class]]) d[names[i]] = a[i];
+                json = d;
+            }
             if (![json isKindOfClass:[NSDictionary class]]) {
                 NSLog(@"[TubeReplacer] POToken challenge json not a dictionary");
-                self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
                 callback(nil, [NSError errorWithDomain:@"dev.preloading.tubereplacer.botguard" code:1 userInfo:nil]);
                 return;
             }
@@ -255,7 +269,10 @@
     NSMutableURLRequest *request = [[NSMutableURLRequest alloc] initWithURL:url];
 
     [request setValue:@"hideBrowserUpgradeBox=true" forHTTPHeaderField:@"Cookie"];
-    [request setValue:@"Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0" forHTTPHeaderField:@"OV-User-Agent"];
+    {
+        extern NSString *TRBotguardUA;
+        [request setValue:(TRBotguardUA ?: @"Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0") forHTTPHeaderField:@"OV-User-Agent"];
+    }
 
     // GTMHTTPFetcher *fetcher1 = [NSClassFromString(@"GTMHTTPFetcher") fetcherWithRequest:request];
     // [fetcher1 beginFetchWithCompletionHandler:^(NSData *response, NSError *error){
@@ -278,8 +295,7 @@
                                                                                 error:&error];
 
         if (error) {
-            NSLog(@"[TubeReplacer] ytCfg regex error -> %@", error);
-            self.errorAlert(localizedStringForKeyTR(@"botguard.ytcfg_regex_fail"));
+            NSLog(@"error -> %@", error);
             callback(error);
             return;
         } 
@@ -424,7 +440,7 @@
     [request setValue:@"application/json" forHTTPHeaderField:@"content-type"];
     [request setValue:@"AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw" forHTTPHeaderField:@"x-goog-api-key"];
     [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"x-user-agent"];
-    [request setValue:self.userAgent forHTTPHeaderField:@"OV-User-Agent"];
+    [request setValue:@"grpc-web-javascript/0.1" forHTTPHeaderField:@"OV-User-Agent"];
 
     NSError *error = nil;
     NSURLResponse *requestResponse = nil;
@@ -441,13 +457,11 @@
                             error:&error];
     if (error) {
         NSLog(@"[TubeReplacer] POToken challenge json decode failed!");
-        self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
         return nil;
     }
 
     if (![json isKindOfClass:[NSDictionary class]]) {
         NSLog(@"[TubeReplacer] POToken challenge json not a dictionary");
-        self.errorAlert(localizedStringForKeyTR(@"botguard.challenge_json_fail"));
         return nil;
     }
 

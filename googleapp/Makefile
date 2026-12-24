@@ -1,6 +1,9 @@
-TARGET := iphone:clang:latest:5.0
+THEOS ?= $(HOME)/theos
+export THEOS
+TARGET := iphone:clang:11.4:9.3
 # INSTALL_TARGET_PROCESSES = YouTube
-ARCHS := armv7 arm64
+ARCHS := armv7
+THEOS_PLATFORM_DEB_COMPRESSION_TYPE := gzip
 
 include $(THEOS)/makefiles/common.mk
 
@@ -13,8 +16,18 @@ COMMON = $(THEOS_PROJECT_DIR)/common
 LIB_DIR = $(THEOS_PROJECT_DIR)/lib
 COMMON_GOOGLE = $(THEOS_PROJECT_DIR)/common-google
 
-TubeReplacerGoogle_FILES = polyfill.x \
+TubeReplacerGoogle_FILES = ios4polyfill.m polyfill.x \
+	keychainfallback.x \
+	signout.x \
+	v13fixes.x \
+	tr_remote.x \
+	settingsdump.x \
+	apiaryauth.x \
 	signin.x \
+	musicsignin.x \
+	signin12.x \
+	channelheader.x \
+	signin11.x \
 	deviceauth.x \
 	frontfeed.x \
 	parsing.x \
@@ -34,6 +47,11 @@ TubeReplacerGoogle_FILES = polyfill.x \
 	playlist.x \
 	likes.x \
 	general.x \
+	clientconfig.x \
+	playerservice.x \
+	captions.x \
+	plusme.x \
+	innertube.x \
 	settings.x \
 	subtitles.x \
 	crashreporter.x \
@@ -42,9 +60,6 @@ TubeReplacerGoogle_FILES = polyfill.x \
 	migration.x \
 	$(shell find $(COMMON)/challengesolver -type f -name '*.m') \
 	$(shell find $(COMMON)/SABR -type f -name '*.m') \
-	$(shell find $(COMMON)/hls -type f -name '*.m') \
-	$(COMMON)/localizer.m \
-	$(COMMON)/preferences.m \
 	Translators/TRJSONUtils.m \
 	Translators/TRJSONTranslator.m \
 	Translators/TRContiunation.m \
@@ -60,10 +75,19 @@ TubeReplacerGoogle_FILES = polyfill.x \
 	$(shell find $(LIB_DIR)/cocoahttpserver -type f -name '*.m') \
 	$(COMMON)/Protobuf.m $(COMMON)/YoutubeClientType.m general.m ../base64/NSData+Base64.m ../base64/NSString+Base64.m
 	
-TubeReplacerGoogle_CFLAGS = -fno-objc-arc -ITranslators -DGOOGLE_APP=1
+TubeReplacerGoogle_CFLAGS = -fno-objc-arc -Wno-deprecated-declarations -Wno-pointer-bool-conversion -include $(THEOS_PROJECT_DIR)/googleapp/ios4compat.h -ITranslators -DGOOGLE_APP=1 -DTR_BUILD=\"$(shell sed -n 's/^Version: //p' $(THEOS_PROJECT_DIR)/control)\"
 # TubeReplacerGoogle_LDFLAGS = ../lib/libtree-sitter.a
 # TubeReplacerGoogle_LDFLAGS = ../lib/libposixshim.a
 TubeReplacerGoogle_OBJCFLAGS += -I$(LIB_DIR)/protobuf
 TubeReplacerGoogle_OBJCFLAGS += -I$(THEOS_PROJECT_DIR)/common/SABR/proto/generated
+TubeReplacerGoogle_FRAMEWORKS += AVFoundation CoreMedia QuartzCore
+
+before-all::
+	rm signinpolyfil.h || true
+	xxd -i signinpolyfil.js > signinpolyfil.h
+
+ifeq (, $(shell which xxd))
+$(error "You are missing `xxd` from your system, which is required to build.")
+endif
 
 include $(THEOS_MAKE_PATH)/tweak.mk

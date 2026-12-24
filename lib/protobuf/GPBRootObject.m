@@ -16,6 +16,7 @@
 #import "GPBExtensionRegistry.h"
 #import "GPBUtilities.h"
 #import "GPBUtilities_PackagePrivate.h"
+#import "TRLockShim.h"
 
 @interface GPBExtensionDescriptor (GPBRootObject)
 // Get singletonName as a c string.

@@ -4,6 +4,7 @@
 #import "general.h"
 #import <execinfo.h>
 #import <mach-o/dyld.h>
+#import <objc/message.h>
 
 @interface SomeProtobufClassIDontWantToRE
 
@@ -38,57 +39,41 @@
 
 @end
 
+// Crash reports and feedback are never sent to anyone's server (not Google's, not the tweak author's) and no files are
+// written for them: the report's summary goes into TubeReplacer.log only.
+static id TRCrashGet(id obj, NSString *sel) {
+    SEL s = NSSelectorFromString(sel);
+    return [obj respondsToSelector:s] ? [obj performSelector:s] : nil;
+}
+
 %hook GIPFeedback
 
 + (void)submitFeedbackWithCollectedData:(GIPFeedbackCollectedData *)collectedData
 {
     GIPCrashReportData *crashReport = [collectedData crashReport];
 
-    NSURL *url = [NSURL URLWithString:
-        @"http://preloading.dev/tweaks/tubereplacer/crashreports.php"];
+    NSMutableString *txt = [NSMutableString string];
+    [txt appendFormat:@"TubeReplacer %@ - YouTube %@ - iOS %@\n", TRPackageVersion(@"dev.memeguyonyt.tubereplacerplus"), version(), [[UIDevice currentDevice] systemVersion]];
+    @try {
+        if (crashReport) {
+            [txt appendFormat:@"Crash date: %@\n", TRCrashGet(crashReport, @"crashDate")];
+            NSException *ex = TRCrashGet(crashReport, @"exception");
+            if (ex) [txt appendFormat:@"Exception: %@: %@\n", [ex name], [ex reason]];
+            if ([(id)crashReport respondsToSelector:@selector(signal)])
+                [txt appendFormat:@"Signal: %d\n", ((int (*)(id, SEL))objc_msgSend)(crashReport, @selector(signal))];
+            NSArray *stack = TRCrashGet(crashReport, @"callStack");
+            if ([stack count]) [txt appendFormat:@"\nCall stack:\n%@\n", [stack componentsJoinedByString:@"\n"]];
+            NSArray *logs = TRCrashGet(crashReport, @"logs");
+            if ([logs count]) [txt appendFormat:@"\nLogs:\n%@\n", [logs componentsJoinedByString:@"\n"]];
+        } else {
+            [txt appendString:@"(feedback without a crash report)\n"];
+        }
+    } @catch (NSException *e) { [txt appendFormat:@"(could not read the report: %@)\n", e]; }
+    NSLog(@"[TubeReplacer] crash report (not sent, not saved):\n%@", txt);
 
-    NSMutableURLRequest *request =
-        [NSMutableURLRequest requestWithURL:url];
+    [%c(GIPToast) showToast:@"Report not sent" forDuration:3.0];
+    if ([(id)crashReport respondsToSelector:@selector(setReportStatus:)]) [crashReport setReportStatus:1]; // handled: the app stops offering to send it
 
-    [request setValue:@"application/x-protobuf"
-        forHTTPHeaderField:@"Content-Type"];
-        
-    GTMHTTPFetcher *fetcher =
-        [%c(GTMHTTPFetcher) fetcherWithRequest:request];
-
-    NSData *postData = [[collectedData exportAsProto] data];
-
-    // patching the protobuf to add some extra info about tubereplacer
-    ProtobufEncoder *pb = [[ProtobufEncoder alloc] initWithExistingData:postData];
-
-    [pb writeMessageField:5 usingBlock:^(ProtobufEncoder *tbSpecific) {
-        [tbSpecific writeStringField:1 string:TRPackageVersion(@"dev.preloading.tubereplacer")];
-    }];
-
-    [fetcher setPostData:[[pb dataRepresentation] retain]];
-
-    if ([self hasInternetConnection]) {
-        NSString *message =
-            [%c(GIPFeedbackLocalizedString) sendMessageString];
-        [%c(GIPToast) showToast:message forDuration:3.0];
-    } else {
-        NSString *message =
-            [%c(GIPFeedbackLocalizedString) sendMessageLaterString];
-        [%c(GIPToast) showToast:message forDuration:3.0];
-
-        [crashReport setReportStatus:0];
-    }
-
-    [fetcher beginFetchWithCompletionHandler:
-     ^(NSData *data, NSError *error) {
-         if (error) {
-             [crashReport setReportStatus:2];   // failed
-         } else {
-             [crashReport setReportStatus:1];   // success
-         }
-     }];
-
-    // Post notification
     [[NSNotificationCenter defaultCenter]
         postNotificationName:@"kGIPFeedbackDidSubmitFeedbackNotification"
                       object:self];

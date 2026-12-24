@@ -37,7 +37,7 @@
     YTSubtitlesService *service = [self valueForKey:l(@"subtitlesService")];
 
     NSArray *trackURLs = nil;
-    if ([version() characterAtIndex:0] == '1') { // 1.X
+    if (isVersion1x()) { // 1.X
         trackURLs = [(YTVideo*)[self valueForKey:l(@"video")] subtitlesTracksURL];
     } else {
         trackURLs = [self valueForKey:@"_subtitlesTracksURL"];

@@ -11,8 +11,6 @@
 #include "appheaders.h"
 #include "general.h"
 #include "common/SABR/TRSabrStream.h"
-#include "common/hls/TRHLSHandler.h"
-
     #import <execinfo.h>
 #import <mach-o/dyld.h>
 
@@ -32,14 +30,6 @@
     YTStream *selectedStream = nil;
     
     for (YTStream *stream in streams) {
-        if ([stream format] == 4) {
-            // hls case
-            TRHLSHandler *hlsStream = (TRHLSHandler*)stream;
-            if ([hlsStream isStreamBad]) {
-                NSLog(@"HLS stream is bad! lets not use it...");
-                continue;
-            }
-        }
         if ([stream format] == 5) {
             // sabr case
             TRSabrStream *sabrStream = (TRSabrStream*)stream;
@@ -65,14 +55,14 @@
 
             if ([version() isEqualToString:@"1.3.0"] || [version() isEqualToString:@"1.2.1"]) {
                 return [%c(YTStream) streamWithURL:[builderURL URL] format:[selectedStream format] encrypted:[selectedStream encrypted] precached:[selectedStream precached]];
-            } else if ([version() isEqualToString:@"2.0.0"]) {
+            } else if (isVersion2x()) {
                 return [%c(YTStream) streamWithURL:[builderURL URL] MIMEType:[selectedStream MIMEType] format:[selectedStream format]];
             } else {
                 return [%c(YTStream) streamWithURL:[builderURL URL] format:[selectedStream format] encrypted:[selectedStream encrypted]];
             }
         }
     } else {
-        // SABR or HLS
+        // SABR
         return selectedStream;
     }
 }
@@ -120,16 +110,6 @@
         }
 
         [sabrStream start];
-    } else if ([stream format] == 4) {
-        TRHLSHandler *hlsStream = (TRHLSHandler*)stream;
-        
-        __block YTPlayerController *blockSelf = self; // prevents a retain cycle
-
-        hlsStream.reloadPlayerFunction = ^{
-            [blockSelf reloadPlayerStream];
-        };
-
-        [hlsStream start];
     }
     
     return %orig;
@@ -138,7 +118,7 @@
 
 -(MLRemoteStream*)remoteStreamFromYTStream:(YTStream*)stream withURL:(NSURL*)url {
     // NSLog(@"remoteStreamFromYTStream");
-    if ([stream format] == 5 || [stream format] == 4) {
+    if ([stream format] == 5) {
         return (MLRemoteStream*)stream;
     }
     return %orig;
@@ -150,7 +130,6 @@
 }
 
 // TODO: for some reason this goes back 3 seconds??? kinda odd. maybe fix that.
-// This seems to probably be it jumping back to the last played segment.
 %new
 -(void)reloadPlayerStream
 {
@@ -228,6 +207,7 @@
 %hook MLPassThroughProxy
 
 -(MLRemoteStream*)selectStream {
+    if (usesNewPlayerPipeline()) return %orig;
     NSArray<YTStream*> *streams = [(MLStreamManifest*)[self valueForKey:l(@"streamManifest")] remoteStreams];
     NSLog(@"streams to select from -> %@", streams);
 
@@ -239,12 +219,6 @@
             // sabr case
             TRSabrStream *sabrStream = (TRSabrStream*)stream;
             if ([sabrStream isStreamBad])
-                continue;
-        }
-        if ([stream format] == 4) {
-            // hls case
-            TRHLSHandler *hlsStream = (TRHLSHandler*)stream;
-            if ([hlsStream isStreamBad])
                 continue;
         }
         if ([stream format] == 2)
@@ -260,7 +234,8 @@
 -(void)stop { 
     MLRemoteStream *selectedStream = [self valueForKey:l(@"selectedStream")];
 
-    if ([selectedStream format] == 5) {
+    // 2.2.0's MLRemoteStream has no -format (and never uses our SABR streams).
+    if (!usesNewPlayerPipeline() && [selectedStream respondsToSelector:@selector(format)] && [selectedStream format] == 5) {
         NSLog(@"proxy stop called! stopping...");
         [(TRSabrStream*)selectedStream cleanup];
     }
@@ -276,7 +251,7 @@
 {
     NSMutableArray *newStreams = [[NSMutableArray alloc] initWithCapacity:streams.count];
     for (YTStream *stream in streams) {
-        if ([stream format] == 5 || [stream format] == 4)
+        if ([stream format] == 5)
             continue;
         [newStreams addObject:stream];
     }
@@ -352,8 +327,6 @@
                 }
                 
                 [manifestStreams addObject:sabrStream];
-            } else if ([stream format] == 4) {
-                [manifestStreams addObject:stream];
             }
         }
         [streamManifest setValue:[manifestStreams copy] forKey:l(@"remoteStreams")];
@@ -405,16 +378,6 @@
             };
 
             [sabrStream start];
-        } else if ([selectedStream format] == 4) {
-            TRHLSHandler *hlsStream = (TRHLSHandler*)selectedStream;
-
-            __block MLPassThroughProxy *blockSelf = self;
-
-            hlsStream.reloadPlayerFunction = ^{
-                [blockSelf reloadPlayerStream];
-            };
-
-            [hlsStream start];
         }
         return YES;
     }
@@ -427,12 +390,18 @@
 
 // 2.0.0
 -(void)start {
+    // 2.1.0+ build a real stream manifest from our player response (see playerservice.x)
+    // with plain progressive MLRemoteStreams: use the stock implementation. (2.1.0 still
+    // has -selectStream, 2.2.0 doesn't, so test the pipeline rather than the selector.)
+    if (usesNewPlayerPipeline() || ![self respondsToSelector:@selector(selectStream)]) {
+        %orig;
+        return;
+    }
     MLRemoteStream *selectedStream = [self selectStream];
     MLRemoteStream *oldSelectedStream = [self valueForKey:l(@"selectedStream")];
     [self setValue:selectedStream forKey:l(@"selectedStream")];
     [oldSelectedStream release];
 
-    NSLog(@"starting playback");
     if (selectedStream != nil)
     {
         if ([selectedStream format] == 5) {
@@ -449,18 +418,6 @@
             };
 
             [sabrStream start];
-        }
-        if ([selectedStream format] == 4) {
-            TRHLSHandler *hlsStream = (TRHLSHandler*)selectedStream;
-            NSLog(@"hls'ing");
-
-            __block MLPassThroughProxy *blockSelf = self;
-
-            hlsStream.reloadPlayerFunction = ^{
-                [blockSelf reloadPlayerStream];
-            };
-
-            [hlsStream start];
         }
         MLPlayer *delegate = [self delegate];
         NSURL *streamURL = [selectedStream URL];

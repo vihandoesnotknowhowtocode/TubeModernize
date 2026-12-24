@@ -14,6 +14,8 @@ typedef NS_ENUM(NSInteger, TRSabrMediaType) {
 @property (nonatomic, assign) TRSabrMediaType mediaType;
 
 @property (nonatomic, assign) BOOL isReadyForPlayback;
+// the init segment exactly as it arrived (ftyp + moov), kept for the local MP4 muxer
+@property (nonatomic, strong) NSData *rawHeader;
 
 // contains the time duration (in ms) of each segment, in ticks, including the segments we do not have downloaded yet, starting from 0 
 @property (nonatomic, strong) NSArray<NSNumber*> *segmentIndexes;

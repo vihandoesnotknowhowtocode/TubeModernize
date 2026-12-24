@@ -143,6 +143,14 @@
 
 -(void)setVideo:(YTVideo*)video userLike:(BOOL)userLike userDislike:(BOOL)userDislike
 {
+    // 2.2.0 moved the likes/dislikes UI into _videoDetailsActionsView and has no
+    // _likesDislikesView ivar; KVC would throw NSUnknownKeyException. The stock
+    // implementation already lays this out correctly there.
+    if (!TRHasIvar(self, l(@"likesDislikesView"))) {
+        %orig;
+        return;
+    }
+
     [(UILabel*)[self valueForKey:l(@"titleLabel")] setText:[video title]];
 
     NSDate *publishedDate;

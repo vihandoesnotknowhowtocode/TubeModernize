@@ -34,6 +34,7 @@
 #import "GPBUnknownFields_PackagePrivate.h"
 #import "GPBUtilities.h"
 #import "GPBUtilities_PackagePrivate.h"
+#import "TRLockShim.h"
 
 // TODO: Consider using on other functions to reduce bloat when
 // some compiler optimizations are enabled.

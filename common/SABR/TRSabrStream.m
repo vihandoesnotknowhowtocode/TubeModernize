@@ -26,7 +26,6 @@
 #import "base64/NSData+Base64.h"
 #import "TRSabrRequest.h"
 #import <sys/utsname.h>
-#include "common/preferences.h"
 
 @implementation TRSabrStream : NSObject
 
@@ -300,7 +299,7 @@
 
     state.playerState = 0;
 
-    // state.stickyResolution = 720;
+    if (self.maxHeight > 0) state.stickyResolution = self.maxHeight;
     state.enableVoiceBoost = false;
     state.bandwidthEstimate = self.bandwidthEstimate;
     state.elapsedWallTimeMs = (-[self.playbackStartAt timeIntervalSinceNow] * 1000);
@@ -333,7 +332,17 @@
 -(StreamerContext*)createStreamerContext {
     StreamerContext *context = [[StreamerContext alloc] init];
 
-    YoutubeClientType *clientType = [YoutubeClientType getSelectedClient];
+    NSDictionary *preferences = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/dev.preloading.tubereplacer.preferences.plist"];
+    YoutubeClientType *clientType = [YoutubeClientType webClient];
+    if ([preferences[@"StreamType"] isEqualToString:@"mweb"]) {
+        clientType = [YoutubeClientType webMobileClient];
+    } else if ([preferences[@"StreamType"] isEqualToString:@"visionos"]) {
+        clientType = [YoutubeClientType visionOSClient];
+    } else if ([preferences[@"StreamType"] isEqualToString:@"android"]) {
+        clientType = [YoutubeClientType androidClient];
+    } else if ([preferences[@"StreamType"] isEqualToString:@"androidvr"]) {
+        clientType = [YoutubeClientType androidVrClient];
+    }
 
     StreamerContext_ClientInfo *clientInfo = [[StreamerContext_ClientInfo alloc] init];
 
@@ -341,8 +350,6 @@
     clientInfo.clientVersion = clientType.version;
     clientInfo.osName = clientType.osName;
     clientInfo.osVersion = clientType.osVersion;
-    clientInfo.deviceMake = clientType.deviceMake;
-    clientInfo.deviceModel = clientType.deviceModel;
 
     // clientInfo.acceptLanguage = [[NSLocale preferredLanguages] firstObject];
     // clientInfo.acceptRegion = [[NSLocale currentLocale] objectForKey:NSLocaleCountryCode];

@@ -54,6 +54,8 @@
 }
 
 -(id)requestToAddToFavoritesWithVideoID:(NSString *)videoId authentication:(id)authentication {
+    if (![(id)self respondsToSelector:@selector(requestToRateWithVideoID:authentication:like:)])
+        return %orig; // 2.9.3+ has no such request builder
     return [self requestToRateWithVideoID:videoId authentication:authentication like:YES]; // i mean i think it used to be a seperate playlist but not it's not so
 }
 

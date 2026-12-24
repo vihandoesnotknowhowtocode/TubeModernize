@@ -59,12 +59,18 @@
     // Detect format by first character
     if (length > 0 && bytes[0] == '<') {
         // XML format - use legacy TBXML parser
+        // newer TBXML (10.x+) has no +tbxmlWithXMLData:error:; those apps' own parsers read XML fine
+        if (![%c(TBXML) respondsToSelector:@selector(tbxmlWithXMLData:error:)]) return %orig(cleanData, error);
         NSLog(@"TubeReplacer: XML detected, using TBXML");
-        TBXML *xml = [%c(TBXML) tbxmlWithXMLData:cleanData error:error];
-        if ([xml rootXMLElement]) {
-            YTTBXMLElement *rootElement = [[[%c(YTTBXMLElement) alloc] 
-                initWithElement:[xml rootXMLElement]] autorelease];
-            return [self parseElement:rootElement error:error];
+        @try {
+            TBXML *xml = [%c(TBXML) tbxmlWithXMLData:cleanData error:error];
+            if ([xml rootXMLElement]) {
+                YTTBXMLElement *rootElement = [[[%c(YTTBXMLElement) alloc]
+                    initWithElement:[xml rootXMLElement]] autorelease];
+                return [self parseElement:rootElement error:error];
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[TubeReplacer] XML parse exception: %@ — %@ %@", [e name], [e reason], [e callStackSymbols]);
         }
         return nil;
     } 
@@ -82,7 +88,12 @@
         }
         
         // Route to parseElement which will use the appropriate translator
-        return [self parseElement:json error:error];
+        @try {
+            return [self parseElement:json error:error];
+        } @catch (NSException *e) {
+            NSLog(@"[TubeReplacer] parser exception: %@ — %@\n%@", [e name], [e reason], [[e callStackSymbols] componentsJoinedByString:@"\n"]);
+            return nil;
+        }
     } 
     else {
         NSLog(@"TubeReplacer: Unknown format, first byte: 0x%02X", bytes[0]);
@@ -100,6 +111,12 @@
              withParser:(id)parser
           responseBlock:(id)responseBlock
              errorBlock:(id)errorBlock {
+    // This wrapper is built around the 1.x-2.3 YTGDataService; later versions keep a
+    // slimmed-down class without these caches/parsers, so leave their requests alone.
+    if (!TRHasIvar(self, l(@"subscriptionPageParser"))) {
+        %orig;
+        return;
+    }
     
     // Wrap the response block to intercept certain responses for caching
     void (^originalResponseBlock)(id) = [responseBlock copy];
@@ -131,143 +148,17 @@
         }
 
         if (originalResponseBlock) {
-            originalResponseBlock(response);
+            @try {
+                originalResponseBlock(response);
+            } @catch (NSException *e) {
+                NSLog(@"[TubeReplacer] response block threw %@: %@ (response %@)\n%@", [e name], [e reason], [response class], [e callStackSymbols]);
+            }
         }
     };
 
     %orig(request, parser, wrappedResponseBlock, errorBlock);
     
     [originalResponseBlock release];
-}
-
-// rewritten to allow the setting of the UA
--(void)makeCustomRequest:(YTGDataRequest*)gdataRequest 
-                        method:(NSString*)httpMethod 
-                        parser:(id)parser 
-                        responseBlock:(id)responseBlock 
-                        errorBlock:(void(^)(NSError *error))errorBlock
-{
-    [gdataRequest retain];
-    [httpMethod retain];
-    [parser retain];
-    [responseBlock retain];
-    [errorBlock retain];
-    
-    GTMOAuth2Authentication *authentication = [gdataRequest authentication];
-
-    if (authentication == nil) {
-        // is "YTUserAuth", but that doesn't exist? This function decompiled SO poorly
-        authentication = [[self valueForKey:l(@"userAuth")] authentication];
-    }
-
-    YTGDataRequest *newGDataRequest;
-    if ([version() isEqualToString:@"1.0.0"] || [version() isEqualToString:@"1.0.1"] || [version() isEqualToString:@"1.1.0"]) {
-        newGDataRequest = gdataRequest;
-    } else {
-        newGDataRequest = [self addDelegatedChannelIDToRequest:gdataRequest withAuth:authentication];
-    }
-    // [gdataRequest release];
-
-    NSURL *url = [newGDataRequest URL];
-    NSMutableURLRequest *request = [NSURLRequest defaultMutableRequestWithURL:url];
-    // [url release];
-
-    // [request addValue:@"2.1" forHTTPHeaderField:@"GData-Version"];
-    [request setHTTPMethod:httpMethod];
-    // [httpMethod release];
-    [request setHTTPBody:[newGDataRequest body]];
-    [request addValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    // [request addValue:@"application/atom+xml; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-
-    // Useragent smuggling
-    NSString *userAgent = objc_getAssociatedObject(gdataRequest, "_userAgent");
-    if (userAgent != nil) {
-        [request addValue:userAgent forHTTPHeaderField:@"OV-User-Agent"];
-        // [userAgent release];
-    }
-
-    [(YTDeviceAuthorizer*)[self valueForKey:l(@"deviceAuthorizer")] signURLRequest:request completionBlock:^(NSError *error) {
-        // w h a t
-        if (error != nil) {
-            errorBlock(nil);
-        } else {
-            [self performHTTPRequest:request withAuthorizer:authentication parser:parser responseBlock:responseBlock errorBlock:^(NSError *error){
-                // 1.3.0, sub_2BCCC, this confuses me
-                if ([version() isEqualToString:@"1.0.0"] || 
-                    [version() isEqualToString:@"1.0.1"] || 
-                    [version() isEqualToString:@"1.1.0"] ||
-                    [version() isEqualToString:@"1.2.1"] || 
-                    [version() isEqualToString:@"1.3.0"] || 
-                    [version() isEqualToString:@"1.4.0"]
-                ) {
-                    errorBlock([self parseError:error]);
-                } else {
-                    errorBlock(error);
-                }
-            }];
-        }
-    }];
-
-    [parser release];
-    [responseBlock release];
-    [errorBlock release];
-    
-}
-
-// are you starting to get the feeling 1.0.1 was rushed and they did a massive cleanup from 1.1.0
--(void)makeWriteRequest:(YTGDataRequest*)gdataRequest 
-                        method:(NSString*)httpMethod 
-                        parser:(id)parser 
-                        responseBlock:(id)responseBlock 
-                        errorBlock:(void(^)(NSError *error))errorBlock
-{
-    [gdataRequest retain];
-    [httpMethod retain];
-    [parser retain];
-    [responseBlock retain];
-    [errorBlock retain];
-    
-    GTMOAuth2Authentication *authentication = [gdataRequest authentication];
-
-    if (authentication == nil) {
-        // is "YTUserAuth", but that doesn't exist? This function decompiled SO poorly
-        authentication = [[self valueForKey:@"userAuthenticator_"] authentication];
-    }
-
-    YTGDataRequest *newGDataRequest = gdataRequest;
-    // [gdataRequest release];
-
-    NSURL *url = [newGDataRequest URL];
-    NSMutableURLRequest *request = [NSURLRequest defaultMutableRequestWithURL:url];
-    // [url release];
-
-    // [request addValue:@"2.1" forHTTPHeaderField:@"GData-Version"];
-    [request setHTTPMethod:httpMethod];
-    // [httpMethod release];
-    [request setHTTPBody:[newGDataRequest body]];
-    [request addValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-    // [request addValue:@"application/atom+xml; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
-
-    // Useragent smuggling
-    NSString *userAgent = objc_getAssociatedObject(gdataRequest, "_userAgent");
-    if (userAgent != nil) {
-        [request addValue:userAgent forHTTPHeaderField:@"OV-User-Agent"];
-        // [userAgent release];
-    }
-
-    [(YTDeviceAuthorizer*)[self valueForKey:l(@"deviceAuthorizer")] signURLRequest:request completionBlock:^(NSError *error) {
-        // w h a t
-        if (error != nil) {
-            errorBlock(nil);
-        } else {
-            [self performHTTPRequest:request withAuthorizer:authentication parser:parser responseBlock:responseBlock errorBlock:errorBlock];
-        }
-    }];
-
-    [parser release];
-    [responseBlock release];
-    [errorBlock release];
-    
 }
 
 %end

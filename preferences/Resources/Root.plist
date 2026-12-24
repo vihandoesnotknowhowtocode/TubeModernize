@@ -665,7 +665,7 @@
 			<key>cell</key>
 			<string>PSLinkListCell</string>
 			<key>default</key>
-			<string>visionos</string>
+			<string>web</string>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -678,9 +678,9 @@
 			<array>
 				<string>web</string>
 				<string>mweb</string>
-				<string>visionos</string>
-				<string>tv_samsung</string>
-				<string>tv_simply</string>
+				<!-- <string>visionos</string> -->
+				<string>android</string>
+				<!-- <string>androidvr</string> -->
 				<string>tuberepair</string>
 				<string>custom</string>
 			</array>
@@ -688,11 +688,65 @@
 			<array>
 				<string>settings.video.stream.web</string>
 				<string>settings.video.stream.mweb</string>
-				<string>settings.video.stream.visionos</string>
-				<string>settings.video.stream.tvsamsung</string>
-				<string>settings.video.stream.tvsimply</string>
+				<!-- <string>settings.video.stream.visionos</string> -->
+				<string>settings.video.stream.android</string>
+				<!-- <string>settings.video.stream.androidvr</string> -->
 				<string>settings.video.stream.tuberepair</string>
 				<string>settings.video.stream.custom</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>auto</string>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>PlaybackQuality</string>
+			<key>label</key>
+			<string>settings.video.playback_quality</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>auto</string>
+				<string>1080</string>
+				<string>720</string>
+				<string>480</string>
+				<string>360</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>settings.video.playback_quality.auto</string>
+				<string>settings.video.playback_quality.1080</string>
+				<string>settings.video.playback_quality.720</string>
+				<string>settings.video.playback_quality.480</string>
+				<string>settings.video.playback_quality.360</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>30</string>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>HDFrameRate</string>
+			<key>label</key>
+			<string>HD frame rate</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>30</string>
+				<string>60</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>30 fps (smoother on older devices)</string>
+				<string>60 fps when the video has it</string>
 			</array>
 		</dict>
 		<dict>
@@ -724,6 +778,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -736,6 +792,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -748,6 +806,52 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>HDSingleFile</string>
+			<key>label</key>
+			<string>settings.video.hd_single_file</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<string>360</string>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>ClassicQuality</string>
+			<key>label</key>
+			<string>settings.video.classic_quality</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validValues</key>
+			<array>
+				<string>1080</string>
+				<string>720</string>
+				<string>480</string>
+				<string>360</string>
+				<string>240</string>
+				<string>144</string>
+			</array>
+			<key>validTitles</key>
+			<array>
+				<string>1080p</string>
+				<string>720p</string>
+				<string>480p</string>
+				<string>360p</string>
+				<string>240p</string>
+				<string>144p</string>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -760,6 +864,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -772,6 +878,8 @@
 		<!-- <dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -792,6 +900,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -804,6 +914,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -824,6 +936,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
 			<key>defaults</key>
 			<string>dev.preloading.tubereplacer.preferences</string>
 			<key>key</key>
@@ -832,6 +946,30 @@
 			<string>settings.experimental.show_live_content</string>
 			<key>default</key>
 			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>TabloidUI</string>
+			<key>label</key>
+			<string>2015 tabbed layout (10.x)</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>dev.preloading.tubereplacer.preferences</string>
+			<key>key</key>
+			<string>StoriesShelf</string>
+			<key>label</key>
+			<string>Shorts as stories (13.x-14.x)</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -845,6 +983,6 @@
 		</dict>
 	</array>
 	<key>title</key>
-	<string>TubeReplacer</string>
+	<string>TubeReplacer+</string>
 </dict>
 </plist>

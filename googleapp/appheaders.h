@@ -4,9 +4,6 @@
 #include "common/challengesolver/challengesolver.h"
 
 /// This is where we put headers that are used in more than one section/.x file
-@interface NSURLRequest (YouTube)
-+(NSMutableURLRequest*)defaultMutableRequestWithURL:(NSURL*)url;
-@end
 
 @interface YTUserAuthenticator: NSObject
 + (id)standardGoogleAuthentication;
@@ -27,7 +24,6 @@
 - (void)saveRegistrationToStorage;
 - (void)performRequestQueueWithError:(id)fp8;
 + (id)decryptDeviceKey:(id)fp8 secret:(id)fp12;
-- (void)signURLRequest:(id)request completionBlock:(id)completionBlock;
 
 // new for tubereplacer
 -(TRPOTokenSolver*)challengeSolver;
@@ -138,7 +134,7 @@
 +(NSString*)localizedCount:(uint64_t)count;
 @end
 
-@interface YTGDataRequest : NSObject
+@interface YTGDataRequest
 
 + (void)setSafeSearchFilter:(int)fp8 toURLBuilder:(id)fp12;
 + (void)setCCFilter:(BOOL)fp8 toURLBuilder:(id)fp12;
@@ -486,6 +482,10 @@ typedef struct _TBXMLElement {
 - (id)initWithID:(id)fp8 title:(id)fp12 description:(id)fp16 uploaderDisplayName:(id)fp20 uploaderChannelID:(id)fp24 uploadedDate:(id)fp28 publishedDate:(id)fp32 duration:(unsigned int)fp36 viewCount:(unsigned long long)fp40 likesCount:(unsigned long long)fp48 dislikesCount:(unsigned long long)fp56 ratingAllowed:(BOOL)ratingAllowed state:(id)fp64 streams:(id)fp68 thumbnailURLs:(id)fp72 subtitlesTracksURL:(id)fp76 commentsAllowed:(BOOL)fp80 commentsURL:(id)fp84 commentsCountHint:(unsigned long long)fp88 relatedURL:(id)fp96 claimed:(BOOL)fp100 monetized:(BOOL)fp104 monetizedCountries:(id)fp108 listed:(BOOL)listed categoryLabel:(id)fp120 categoryTerm:(id)fp124 adultContent:(BOOL)fp132 editURL:(id)editURL paidContent:(BOOL)paidContent videoPro:(id)fp136 liveEventURL:(id)liveEventURL currentViewers:(int)currentViewers;
 // 1.4.0
 - (id)initWithID:(id)fp8 title:(id)fp12 description:(id)fp16 uploaderDisplayName:(id)fp20 uploaderChannelID:(id)fp24 uploadedDate:(id)fp28 publishedDate:(id)fp32 duration:(unsigned int)fp36 viewCount:(unsigned long long)fp40 likesCount:(unsigned long long)fp48 dislikesCount:(unsigned long long)fp56 ratingAllowed:(BOOL)ratingAllowed state:(id)fp64 streams:(id)fp68 thumbnailURLs:(id)fp72 subtitlesTracksURL:(id)fp76 commentsAllowed:(BOOL)fp80 commentsURL:(id)fp84 commentsCountHint:(unsigned long long)fp88 relatedURL:(id)fp96 claimed:(BOOL)fp100 monetized:(BOOL)fp104 monetizedCountries:(id)fp108 listed:(BOOL)listed categoryLabel:(id)fp120 categoryTerm:(id)fp124 adultContent:(BOOL)fp132 editURL:(id)editURL paidContent:(BOOL)paidContent privateContent:(BOOL)privateContent videoPro:(id)fp136 liveEventURL:(id)liveEventURL currentViewers:(int)currentViewers;
+// 2.2.0 (no streams:/subtitlesTracksURL:; types taken from the binary)
+- (id)initWithID:(id)videoId title:(id)title description:(id)description uploaderDisplayName:(id)uploaderDisplayName uploaderChannelID:(id)uploaderChannelID uploadedDate:(id)uploadedDate publishedDate:(id)publishedDate duration:(unsigned int)duration viewCount:(unsigned long long)viewCount likesCount:(unsigned long long)likesCount dislikesCount:(unsigned long long)dislikesCount ratingAllowed:(BOOL)ratingAllowed state:(id)state thumbnailURLs:(id)thumbnailURLs commentsAllowed:(BOOL)commentsAllowed commentsURL:(id)commentsURL commentsCountHint:(unsigned long long)commentsCountHint relatedURL:(id)relatedURL claimed:(BOOL)claimed monetized:(BOOL)monetized monetizedCountries:(id)monetizedCountries listed:(BOOL)listed categoryLabel:(id)categoryLabel categoryTerm:(id)categoryTerm adultContent:(BOOL)adultContent editURL:(id)editURL paidContent:(BOOL)paidContent privateContent:(BOOL)privateContent videoPro:(id)videoPro liveEventURL:(id)liveEventURL currentViewers:(unsigned long long)currentViewers;
+// 2.1.0 (no streams:, still has subtitlesTracksURL:; types taken from the binary)
+- (id)initWithID:(id)videoId title:(id)title description:(id)description uploaderDisplayName:(id)uploaderDisplayName uploaderChannelID:(id)uploaderChannelID uploadedDate:(id)uploadedDate publishedDate:(id)publishedDate duration:(unsigned int)duration viewCount:(unsigned long long)viewCount likesCount:(unsigned long long)likesCount dislikesCount:(unsigned long long)dislikesCount ratingAllowed:(BOOL)ratingAllowed state:(id)state thumbnailURLs:(id)thumbnailURLs subtitlesTracksURL:(id)subtitlesTracksURL commentsAllowed:(BOOL)commentsAllowed commentsURL:(id)commentsURL commentsCountHint:(unsigned long long)commentsCountHint relatedURL:(id)relatedURL claimed:(BOOL)claimed monetized:(BOOL)monetized monetizedCountries:(id)monetizedCountries listed:(BOOL)listed categoryLabel:(id)categoryLabel categoryTerm:(id)categoryTerm adultContent:(BOOL)adultContent editURL:(id)editURL paidContent:(BOOL)paidContent privateContent:(BOOL)privateContent videoPro:(id)videoPro liveEventURL:(id)liveEventURL currentViewers:(unsigned long long)currentViewers;
 
 // no clue
 - (BOOL)isLive;
@@ -1211,6 +1211,8 @@ typedef struct _TBXMLElement {
 @end
 
 @interface YTUserProfile : NSObject
+// 2.3.1+ (adds userID:; types taken from the binaries)
+- (id)initWithDisplayName:(id)displayName userID:(id)userID hasChannel:(BOOL)hasChannel channelID:(id)channelID channelName:(id)channelName eligibleForChannel:(BOOL)eligibleForChannel googlePlusUserID:(id)googlePlusUserID age:(unsigned int)age thumbnailURL:(id)thumbnailURL uploadsURL:(id)uploadsURL playlistsURL:(id)playlistsURL uploadedCount:(unsigned long long)uploadedCount favoritesCount:(unsigned long long)favoritesCount subscriptionsCount:(unsigned long long)subscriptionsCount uploadViewsCount:(unsigned long long)uploadViewsCount channelViewsCount:(unsigned long long)channelViewsCount subscribersCount:(unsigned long long)subscribersCount;
 - (unsigned long long)subscribersCount;
 - (unsigned long long)channelViewsCount;
 - (unsigned long long)uploadViewsCount;
@@ -1271,13 +1273,9 @@ typedef struct _TBXMLElement {
 - (void)cacheVideosFromEventPage:(id)fp8;
 - (void)cacheVideosFromVideoPage:(id)fp8;
 - (void)cacheChannel:(YTChannel*)channel;
-- (void)notifyPlaylistDidDelete:(id)contentURL;
 -(YTCache*)channelCache ;
 
 -(void)notifySubscriptionDidChange:(id)fp8 subscribed:(BOOL)fp12;
-
--(YTGDataRequest*)addDelegatedChannelIDToRequest:(YTGDataRequest*)request withAuth:(id)auth;
--(NSError*)parseError:(NSError*)error;
 @end
 
 
@@ -1456,6 +1454,7 @@ typedef struct _TBXMLElement {
 // - (id)copyWithZone:(struct _NSZone *)fp8;
 - (void)dealloc;
 - (id)initWithEntries:(id)fp8 totalResults:(int)fp12 entriesPerPage:(int)fp16 startIndex:(int)fp20 nextURL:(id)fp24 previousURL:(id)fp28;
+- (id)initWithEntries:(id)entries totalResults:(int)total entriesPerPage:(int)per nextToken:(id)nextToken previousToken:(id)previousToken;
 
 @end
 
