@@ -1712,13 +1712,16 @@ static id TRFixInner(id node) {
         if (![shelf isKindOfClass:[NSDictionary class]]) return @{};
         if (majorVersion() == 13 || majorVersion() == 14) {
             // 13.x / 14.x: personalized Shorts on Home must NOT show up as 2018 "Stories" circles.
-            // Harvest them into the personalized Shorts queue for the real vertical Shorts tab and keep Home clean.
+            // Harvest them into the personalized Shorts queue (unless this response is from Library/History/Playlists).
             NSMutableArray *sh = [NSMutableArray array];
             TRCollectKey(shelf, @"shortsLockupViewModel", sh, 0);
             TRCollectKey(shelf, @"reelItemRenderer", sh, 0);
             if ([sh count]) {
-                TRV13HarvestPersonalShortsFromJSON(shelf, YES);
-                NSLog(@"[TubeReplacer] 13.x home Shorts shelf: harvested %lu personalized short(s) (hidden from Home as Stories)", (unsigned long)[sh count]);
+                BOOL skipHarvest = [[[NSThread currentThread] threadDictionary][@"TRNoShortsHarvest"] boolValue];
+                if (!skipHarvest) {
+                    TRV13HarvestPersonalShortsFromJSON(shelf, YES);
+                    NSLog(@"[TubeReplacer] 13.x home Shorts shelf: harvested %lu personalized short(s) (hidden from Home as Stories)", (unsigned long)[sh count]);
+                }
                 return @{};
             }
         }
@@ -3218,6 +3221,7 @@ static NSMutableDictionary *TRCommentRendererFrom(id item, NSDictionary *json, N
     if (![av length]) av = TRDig(e, @[@"avatar", @"image", @"sources", @0, @"url"]);
     if ([av length]) cr[@"authorThumbnail"] = @{ @"thumbnails": @[ @{ @"url": av, @"width": @48, @"height": @48 } ] };
     if ([text length]) cr[@"contentText"] = TRCommentText(text, gTRCommentVideoID);
+    else cr[@"contentText"] = TRSimpleText(@"[Image / attachment]");
     NSString *pinned = [vm isKindOfClass:[NSDictionary class]] ? vm[@"pinnedText"] : nil;
     if ([pinned isKindOfClass:[NSString class]] && [pinned length]) { // "Pinned by @creator"
         if (majorVersion() >= 12) cr[@"pinnedCommentBadge"] = @{ @"pinnedCommentBadgeRenderer": @{ @"label": TRSimpleText(pinned) } }; // v11 has no pinned badge: nothing shown
@@ -3693,15 +3697,76 @@ static void TRShortsQueueAdd(NSArray *ids, BOOL front) {
 }
 static void TRCollectKey(id node, NSString *key, NSMutableArray *out, int depth);
 static NSMutableArray *gTRV13PersonalShorts = nil;
+static NSMutableArray *gTRV13WatchedShortOrder = nil;
+static NSMutableSet *gTRV13WatchedShortIDs = nil;
+static void TRV13LoadWatchedShorts(void) {
+    if (gTRV13WatchedShortIDs) return;
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"TRV13WatchedShortIDs"];
+    gTRV13WatchedShortOrder = [[NSMutableArray alloc] initWithArray:[saved isKindOfClass:[NSArray class]] ? saved : @[]];
+    gTRV13WatchedShortIDs = [[NSMutableSet alloc] initWithArray:gTRV13WatchedShortOrder];
+}
+static BOOL TRV13IsShortWatched(NSString *vid) {
+    if (![vid length]) return YES;
+    @synchronized ([NSUserDefaults class]) {
+        TRV13LoadWatchedShorts();
+        return [gTRV13WatchedShortIDs containsObject:vid];
+    }
+}
+static void TRV13MarkShortsWatched(NSArray *vids) {
+    if (![vids count]) return;
+    @synchronized ([NSUserDefaults class]) {
+        TRV13LoadWatchedShorts();
+        BOOL changed = NO;
+        for (NSString *vid in vids) {
+            if (![vid isKindOfClass:[NSString class]] || [vid length] != 11) continue;
+            if ([gTRV13WatchedShortIDs containsObject:vid]) continue;
+            [gTRV13WatchedShortIDs addObject:vid];
+            [gTRV13WatchedShortOrder addObject:vid];
+            changed = YES;
+        }
+        while ([gTRV13WatchedShortOrder count] > 400) {
+            NSString *old = gTRV13WatchedShortOrder[0];
+            [gTRV13WatchedShortIDs removeObject:old];
+            [gTRV13WatchedShortOrder removeObjectAtIndex:0];
+        }
+        if (changed) {
+            [[NSUserDefaults standardUserDefaults] setObject:[[gTRV13WatchedShortOrder copy] autorelease] forKey:@"TRV13WatchedShortIDs"];
+        }
+    }
+}
+static void TRV13MarkShortsWatchedFromJSON(id json) {
+    if (!json) return;
+    @try {
+        NSMutableArray *vids = [NSMutableArray array];
+        NSMutableArray *eps = [NSMutableArray array];
+        TRCollectKey(json, @"reelWatchEndpoint", eps, 0);
+        for (NSDictionary *e in eps) {
+            if ([e isKindOfClass:[NSDictionary class]] && [e[@"videoId"] isKindOfClass:[NSString class]]) [vids addObject:e[@"videoId"]];
+        }
+        NSMutableArray *reels = [NSMutableArray array];
+        TRCollectKey(json, @"reelItemRenderer", reels, 0);
+        for (NSDictionary *r in reels) {
+            if ([r isKindOfClass:[NSDictionary class]] && [r[@"videoId"] isKindOfClass:[NSString class]]) [vids addObject:r[@"videoId"]];
+        }
+        if ([vids count]) {
+            TRV13MarkShortsWatched(vids);
+            NSLog(@"[TubeReplacer] v13 shorts: marked %lu history/library short(s) as watched (excluded from Shorts feed)", (unsigned long)[vids count]);
+        }
+    } @catch (NSException *e) {}
+}
 static void TRV13LoadPersonalShorts(void) {
     @synchronized ([NSUserDefaults class]) {
         if (gTRV13PersonalShorts) return;
-        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"TRV13PersonalShorts"];
+        // V3 key wipes any cache previously polluted by TRFetchHistoryItems (FEhistory).
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"TRV13PersonalShorts"];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"TRV13PersonalShortsV2"];
+        NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"TRV13PersonalShortsV3"];
         gTRV13PersonalShorts = [[NSMutableArray alloc] initWithArray:[saved isKindOfClass:[NSArray class]] ? saved : @[]];
     }
 }
 static void TRV13HarvestPersonalShortsFromJSON(id json, BOOL front) {
     if (!json) return;
+    if ([[[NSThread currentThread] threadDictionary][@"TRNoShortsHarvest"] boolValue]) return;
     @try {
         NSMutableArray *locks = [NSMutableArray array];
         NSMutableArray *reels = [NSMutableArray array];
@@ -3733,13 +3798,14 @@ static void TRV13HarvestPersonalShortsFromJSON(id json, BOOL front) {
         if (![found count]) return;
         @synchronized ([NSUserDefaults class]) {
             TRV13LoadPersonalShorts();
+            TRV13LoadWatchedShorts();
             NSMutableSet *have = [NSMutableSet set];
             for (NSDictionary *it in gTRV13PersonalShorts) if ([it[@"videoId"] length]) [have addObject:it[@"videoId"]];
             NSUInteger at = 0;
             BOOL changed = NO;
             for (NSDictionary *it in found) {
                 NSString *vid = it[@"videoId"];
-                if ([have containsObject:vid]) continue;
+                if ([have containsObject:vid] || [gTRV13WatchedShortIDs containsObject:vid]) continue;
                 [have addObject:vid];
                 if (front) [gTRV13PersonalShorts insertObject:it atIndex:at++];
                 else [gTRV13PersonalShorts addObject:it];
@@ -3747,7 +3813,7 @@ static void TRV13HarvestPersonalShortsFromJSON(id json, BOOL front) {
             }
             while ([gTRV13PersonalShorts count] > 150) [gTRV13PersonalShorts removeLastObject];
             if (changed) {
-                [[NSUserDefaults standardUserDefaults] setObject:[[gTRV13PersonalShorts copy] autorelease] forKey:@"TRV13PersonalShorts"];
+                [[NSUserDefaults standardUserDefaults] setObject:[[gTRV13PersonalShorts copy] autorelease] forKey:@"TRV13PersonalShortsV3"];
                 NSLog(@"[TubeReplacer] v13 personalized Shorts cache: %lu item(s) (added %lu)", (unsigned long)[gTRV13PersonalShorts count], (unsigned long)at);
             }
         }
@@ -3929,7 +3995,8 @@ static NSDictionary *TRPlaylistHeader16(NSDictionary *json) {
 static NSDictionary *TRNormalizeResponse(NSDictionary *json) {
     id rawLiveChat = [json isKindOfClass:[NSDictionary class]] ? TRDig(json, @[@"contents", @"twoColumnWatchNextResults", @"conversationBar", @"liveChatRenderer"]) : nil;
     if (TRHasShorts() || majorVersion() == 13 || majorVersion() == 14) {
-        TRHarvestShorts(json, YES);
+        BOOL skipHarvest = [[[NSThread currentThread] threadDictionary][@"TRNoShortsHarvest"] boolValue];
+        if (!skipHarvest) TRHarvestShorts(json, YES);
         if (TRHasShorts()) json = TRShortsVertical(json, 0);
     }
     NSMutableDictionary *r = [[TRFix(json) mutableCopy] autorelease];
@@ -5008,7 +5075,10 @@ static void TRFetchHistoryItems(void (^done)(void)) {
     TRPostInnerTube(@"browse", @{ @"browseId": @"FEhistory" }, ^(NSDictionary *tj, NSInteger tc, NSError *te) {
         @try {
             if (tj && tc < 400) {
+                TRV13MarkShortsWatchedFromJSON(tj);
+                [[NSThread currentThread] threadDictionary][@"TRNoShortsHarvest"] = @YES;
                 NSDictionary *tn = TRNormalizeResponse(tj);
+                [[[NSThread currentThread] threadDictionary] removeObjectForKey:@"TRNoShortsHarvest"];
                 NSMutableArray *vs = [NSMutableArray array];
                 TRCollectKey(tn, @"compactVideoRenderer", vs, 0);
                 NSMutableArray *items = [NSMutableArray array];
@@ -10271,7 +10341,17 @@ static void TRBridgeRun(id service, NSURLRequest *httpReq, id parser, NSString *
             json = slim;
             tNorm0 = [NSDate timeIntervalSinceReferenceDate];
         }
+        NSString *browseId = ([endpoint isEqualToString:@"browse"] && [body[@"browseId"] isKindOfClass:[NSString class]]) ? body[@"browseId"] : nil;
+        BOOL isHistoryLikeBrowse = browseId && ([browseId isEqualToString:@"FElibrary"] || [browseId isEqualToString:@"FEhistory"] || [browseId isEqualToString:@"VLLL"] || [browseId isEqualToString:@"VLWL"] || [browseId hasPrefix:@"VL"]);
+        if (isHistoryLikeBrowse) {
+            // Never seed the Shorts tab from Library / History / Liked / playlist responses; mark them watched instead!
+            TRV13MarkShortsWatchedFromJSON(json);
+            [[NSThread currentThread] threadDictionary][@"TRNoShortsHarvest"] = @YES;
+        }
         NSDictionary *norm = TRNormalizeResponse(json);
+        if (isHistoryLikeBrowse) {
+            [[[NSThread currentThread] threadDictionary] removeObjectForKey:@"TRNoShortsHarvest"];
+        }
         if (tNorm0 > 0) {
             NSLog(@"[TubeReplacer] bridge next: normalized slim JSON in %.2fs", [NSDate timeIntervalSinceReferenceDate] - tNorm0);
         }
@@ -15887,11 +15967,47 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
 - (void)dismiss;
 @end
 
+static NSCache *TRV13CommentsPrefetchCache(void) {
+    static NSCache *c = nil;
+    if (!c) { c = [[NSCache alloc] init]; c.countLimit = 4; }
+    return c;
+}
+static NSMutableDictionary *TRV13CommentsPrefetchWaiters(void) {
+    static NSMutableDictionary *d = nil;
+    if (!d) d = [[NSMutableDictionary alloc] init];
+    return d;
+}
+static NSMutableSet *TRV13CommentsPrefetchInflight(void) {
+    static NSMutableSet *s = nil;
+    if (!s) s = [[NSMutableSet alloc] init];
+    return s;
+}
 static NSString *TRV13FindNextCommentsCont(id json) {
     if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    // Prefer continuationItemRenderer inside continuationItems (the actual "next page" cursor),
+    // skipping sortMenu continuationCommands (which repeat "Top comments" == current token!).
+    NSMutableArray *cirs = [NSMutableArray array];
+    TRCollectKey(json, @"continuationItemRenderer", cirs, 0);
+    for (id cir in [cirs reverseObjectEnumerator]) {
+        if (![cir isKindOfClass:[NSDictionary class]]) continue;
+        NSString *t = TRDig(cir, @[@"continuationEndpoint", @"continuationCommand", @"token"]);
+        if (![t isKindOfClass:[NSString class]] || ![t length]) {
+            t = TRDig(cir, @[@"button", @"buttonRenderer", @"command", @"continuationCommand", @"token"]);
+        }
+        if ([t isKindOfClass:[NSString class]] && [t length]) return t;
+    }
+    // Fallback: nextContinuationData (older responses)
+    NSMutableArray *ncds = [NSMutableArray array];
+    TRCollectKey(json, @"nextContinuationData", ncds, 0);
+    for (id n in [ncds reverseObjectEnumerator]) {
+        if ([n isKindOfClass:[NSDictionary class]] && [n[@"continuation"] isKindOfClass:[NSString class]] && [n[@"continuation"] length]) {
+            return n[@"continuation"];
+        }
+    }
+    // Last resort: pick a continuationCommand that isn't inside sortMenu (scan from end)
     NSMutableArray *ccs = [NSMutableArray array];
     TRCollectKey(json, @"continuationCommand", ccs, 0);
-    for (id c in ccs) {
+    for (id c in [ccs reverseObjectEnumerator]) {
         if ([c isKindOfClass:[NSDictionary class]] && [c[@"token"] isKindOfClass:[NSString class]] && [c[@"token"] length]) {
             return c[@"token"];
         }
@@ -15955,6 +16071,8 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _comments = [[NSMutableArray alloc] init];
         _avatarCache = [[NSCache alloc] init];
+        _avatarCache.countLimit = 25;
+        _avatarCache.totalCostLimit = 4 * 1024 * 1024;
 
         _backdrop = [[UIView alloc] initWithFrame:self.bounds];
         _backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -15969,7 +16087,9 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
         CGFloat sx = floor((self.bounds.size.width - sw) / 2.0f);
         _sheet = [[UIView alloc] initWithFrame:CGRectMake(sx, self.bounds.size.height, sw, sh)];
         _sheet.backgroundColor = [UIColor colorWithRed:0.08f green:0.08f blue:0.09f alpha:0.98f];
-        _sheet.layer.cornerRadius = 16.0f;
+        _sheet.layer.cornerRadius = 18.0f;
+        _sheet.layer.borderWidth = 0.75f;
+        _sheet.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.14f].CGColor;
         _sheet.clipsToBounds = YES;
         [self addSubview:_sheet];
 
@@ -15998,31 +16118,44 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
         sep.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [_sheet addSubview:sep];
 
-        _table = [[UITableView alloc] initWithFrame:CGRectMake(0, 55, sw, sh - 55 - 52) style:UITableViewStylePlain];
+        _table = [[UITableView alloc] initWithFrame:CGRectMake(0, 55, sw, sh - 55 - 56) style:UITableViewStylePlain];
         _table.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         _table.backgroundColor = [UIColor clearColor];
-        _table.separatorColor = [UIColor colorWithWhite:0.18f alpha:1];
+        _table.separatorColor = [UIColor colorWithWhite:1.0f alpha:0.07f];
+        _table.separatorInset = UIEdgeInsetsMake(0, 60, 0, 14);
+        _table.contentInset = UIEdgeInsetsMake(4, 0, 16, 0);
+        _table.scrollIndicatorInsets = _table.contentInset;
         _table.dataSource = self;
         _table.delegate = self;
         _table.tableFooterView = [[[UIView alloc] initWithFrame:CGRectZero] autorelease];
         [_sheet addSubview:_table];
 
-        _composerBar = [[UIView alloc] initWithFrame:CGRectMake(0, sh - 52, sw, 52)];
+        UIView *dragHeader = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, sw - 54, 54)] autorelease];
+        dragHeader.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        dragHeader.backgroundColor = [UIColor clearColor];
+        UIPanGestureRecognizer *hpan = [[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSheetPan:)] autorelease];
+        [dragHeader addGestureRecognizer:hpan];
+        [_sheet addSubview:dragHeader];
+        [_sheet bringSubviewToFront:_titleLabel];
+
+        _composerBar = [[UIView alloc] initWithFrame:CGRectMake(0, sh - 56, sw, 56)];
         _composerBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-        _composerBar.backgroundColor = [UIColor colorWithRed:0.12f green:0.12f blue:0.13f alpha:1.0f];
+        _composerBar.backgroundColor = [UIColor colorWithRed:0.11f green:0.11f blue:0.12f alpha:1.0f];
         UIView *csep = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, sw, 0.5f)] autorelease];
-        csep.backgroundColor = [UIColor colorWithWhite:0.28f alpha:1];
+        csep.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
         csep.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [_composerBar addSubview:csep];
 
-        _inputField = [[UITextField alloc] initWithFrame:CGRectMake(14, 9, sw - 74, 34)];
+        _inputField = [[UITextField alloc] initWithFrame:CGRectMake(14, 10, sw - 74, 36)];
         _inputField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        _inputField.backgroundColor = [UIColor colorWithWhite:0.20f alpha:1];
-        _inputField.layer.cornerRadius = 17.0f;
+        _inputField.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.10f];
+        _inputField.layer.cornerRadius = 18.0f;
+        _inputField.layer.borderWidth = 0.75f;
+        _inputField.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.18f].CGColor;
         _inputField.textColor = [UIColor whiteColor];
         _inputField.font = [UIFont systemFontOfSize:14];
-        _inputField.attributedPlaceholder = [[[NSAttributedString alloc] initWithString:@"Add a comment..." attributes:@{ NSForegroundColorAttributeName: [UIColor colorWithWhite:0.65f alpha:1] }] autorelease];
-        UIView *pad = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 34)] autorelease];
+        _inputField.attributedPlaceholder = [[[NSAttributedString alloc] initWithString:@"Add a comment..." attributes:@{ NSForegroundColorAttributeName: [UIColor colorWithWhite:0.62f alpha:1] }] autorelease];
+        UIView *pad = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 36)] autorelease];
         _inputField.leftView = pad;
         _inputField.leftViewMode = UITextFieldViewModeAlways;
         _inputField.returnKeyType = UIReturnKeySend;
@@ -16030,11 +16163,11 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
         [_composerBar addSubview:_inputField];
 
         _sendBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-        _sendBtn.frame = CGRectMake(sw - 52, 8, 38, 36);
+        _sendBtn.frame = CGRectMake(sw - 50, 10, 36, 36);
         _sendBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
         _sendBtn.backgroundColor = [UIColor colorWithRed:0.18f green:0.53f blue:1.0f alpha:1];
         _sendBtn.layer.cornerRadius = 18.0f;
-        [_sendBtn setImage:TRV13VectorIcon(@"share", 19, [UIColor whiteColor], YES) forState:UIControlStateNormal];
+        [_sendBtn setImage:TRV13VectorIcon(@"send", 18, [UIColor whiteColor], YES) forState:UIControlStateNormal];
         [_sendBtn addTarget:self action:@selector(sendCommentTapped) forControlEvents:UIControlEventTouchUpInside];
         [_composerBar addSubview:_sendBtn];
         [_sheet addSubview:_composerBar];
@@ -16153,6 +16286,7 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
     _kbHeight = 0;
     [_comments removeAllObjects];
     [_table reloadData];
+    [_table setContentOffset:CGPointMake(0, -_table.contentInset.top) animated:NO];
     _emptyLabel.text = @"";
     _titleLabel.text = @"Comments";
     _loading = NO;
@@ -16173,6 +16307,30 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
     [self loadInitialComments];
 }
 
+- (void)handleSheetPan:(UIPanGestureRecognizer *)pan {
+    if (_closed) return;
+    CGFloat sh = floor(self.bounds.size.height * 0.66f);
+    CGFloat sw = MIN(self.bounds.size.width, 620.0f);
+    CGFloat sx = floor((self.bounds.size.width - sw) / 2.0f);
+    CGFloat baseY = MAX(24.0f, self.bounds.size.height - sh - _kbHeight);
+    CGPoint tr = [pan translationInView:self];
+    if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat dy = MAX(0.0f, tr.y);
+        _sheet.frame = CGRectMake(sx, baseY + dy, sw, _sheet.frame.size.height);
+        _backdrop.alpha = MAX(0.0f, 1.0f - (dy / MAX(120.0f, sh)));
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        CGFloat vy = [pan velocityInView:self].y;
+        if (tr.y > 95.0f || vy > 520.0f) {
+            [self dismiss];
+        } else {
+            [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                _backdrop.alpha = 1.0f;
+                _sheet.frame = CGRectMake(sx, baseY, sw, _sheet.frame.size.height);
+            } completion:nil];
+        }
+    }
+}
+
 - (void)dismiss {
     if (_closed) return;
     _closed = YES;
@@ -16187,13 +16345,115 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
     }];
 }
 
+static void TRV13FinishPrefetchWaiters(NSString *vid, NSDictionary *pkg) {
+    NSArray *waiters = nil;
+    @synchronized ([TRV13CommentsPrefetchCache() class]) {
+        [TRV13CommentsPrefetchInflight() removeObject:vid];
+        NSMutableArray *arr = TRV13CommentsPrefetchWaiters()[vid];
+        if (arr) {
+            waiters = [[arr copy] autorelease];
+            [TRV13CommentsPrefetchWaiters() removeObjectForKey:vid];
+        }
+    }
+    if (![waiters count]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^wb)(NSDictionary *) in waiters) wb(pkg);
+    });
+}
+
+static void TRV13PrefetchCommentsForVideoID(NSString *vid) {
+    if (![vid length]) return;
+    if ([TRV13CommentsPrefetchCache() objectForKey:vid]) return;
+    @synchronized ([TRV13CommentsPrefetchCache() class]) {
+        if ([TRV13CommentsPrefetchInflight() containsObject:vid]) return;
+        [TRV13CommentsPrefetchInflight() addObject:vid];
+    }
+    NSString *vCopy = [[vid copy] autorelease];
+    TRPostInnerTubeEx(@"next", @{ @"videoId": vCopy }, NO, ^(NSDictionary *nj, NSInteger sc, NSError *err) {
+        NSString *tok = nj ? TRFindCommentsToken(nj, 0) : nil;
+        if (![tok length]) {
+            TRV13FinishPrefetchWaiters(vCopy, nil);
+            return;
+        }
+        TRPostInnerTubeEx(@"next", @{ @"continuation": tok }, NO, ^(NSDictionary *cj, NSInteger cc, NSError *ce) {
+            NSMutableArray *parsed = [NSMutableArray array];
+            NSString *nextTok = nil;
+            NSString *cpFound = nil;
+            NSString *title = nil;
+            @try {
+                NSMutableSet *seen = [NSMutableSet set];
+                if (cj) {
+                    id cp = TRFindKey(cj, @"createCommentParams", 0);
+                    if ([cp isKindOfClass:[NSString class]] && [cp length]) cpFound = cp;
+                    TRV13ExtractCommentsFromJSON(cj, parsed, seen);
+                    NSString *cand = TRV13FindNextCommentsCont(cj);
+                    if ([cand length] && ![cand isEqualToString:tok]) nextTok = cand;
+                    id hdr = TRFindKey(cj, @"commentsHeaderRenderer", 0);
+                    if ([hdr isKindOfClass:[NSDictionary class]]) title = TRTextOf(hdr[@"countText"]);
+                }
+            } @catch (NSException *e) {}
+            NSMutableDictionary *pkg = nil;
+            if ([parsed count] || [nextTok length]) {
+                pkg = [NSMutableDictionary dictionary];
+                pkg[@"comments"] = parsed;
+                if ([nextTok length]) pkg[@"next"] = nextTok;
+                if ([cpFound length]) pkg[@"cp"] = cpFound;
+                if ([title length]) pkg[@"title"] = title;
+                [TRV13CommentsPrefetchCache() setObject:pkg forKey:vCopy];
+                NSLog(@"[TubeReplacer] v13 shorts comments prefetched %@: +%lu next=%@ cp=%@", vCopy, (unsigned long)[parsed count], nextTok ? @"yes" : @"no", cpFound ? @"yes" : @"no");
+            }
+            TRV13FinishPrefetchWaiters(vCopy, pkg);
+        });
+    });
+}
+
+- (void)applyPrefetchedComments:(NSDictionary *)pre videoId:(NSString *)vid {
+    [_spinner stopAnimating];
+    [_comments removeAllObjects];
+    [_comments addObjectsFromArray:pre[@"comments"]];
+    [_continuation release]; _continuation = [pre[@"next"] copy];
+    [_createParams release]; _createParams = [pre[@"cp"] copy];
+    if ([pre[@"title"] length]) _titleLabel.text = pre[@"title"];
+    _emptyLabel.text = [_comments count] ? @"" : @"No comments yet.";
+    [_table reloadData];
+    NSLog(@"[TubeReplacer] v13 shorts comments instant hit %@: %lu rows next=%@", vid, (unsigned long)[_comments count], _continuation ? @"yes" : @"no");
+}
+
 - (void)loadInitialComments {
     if (_loading || _closed) return;
+    NSString *vid = [[_videoId copy] autorelease];
+    // Instant hit (0.0s!) if prefetched while watching this Short
+    NSDictionary *pre = [TRV13CommentsPrefetchCache() objectForKey:vid];
+    if ([pre isKindOfClass:[NSDictionary class]] && [pre[@"comments"] isKindOfClass:[NSArray class]]) {
+        [self applyPrefetchedComments:pre videoId:vid];
+        return;
+    }
     _loading = YES;
     [_spinner startAnimating];
     _emptyLabel.text = @"Loading comments...";
     NSUInteger mySeq = _loadSeq;
-    NSString *vid = [[_videoId copy] autorelease];
+    // Reuse in-flight prefetch if one is already running (avoids duplicate next POSTs!)
+    BOOL joinedInflight = NO;
+    @synchronized ([TRV13CommentsPrefetchCache() class]) {
+        if ([TRV13CommentsPrefetchInflight() containsObject:vid]) {
+            NSMutableArray *arr = TRV13CommentsPrefetchWaiters()[vid];
+            if (!arr) { arr = [NSMutableArray array]; TRV13CommentsPrefetchWaiters()[vid] = arr; }
+            void (^wb)(NSDictionary *) = ^(NSDictionary *pkg) {
+                if (mySeq != _loadSeq) return;
+                _loading = NO;
+                if (_closed) return;
+                if ([pkg isKindOfClass:[NSDictionary class]] && [pkg[@"comments"] isKindOfClass:[NSArray class]]) {
+                    [self applyPrefetchedComments:pkg videoId:vid];
+                } else {
+                    [_spinner stopAnimating];
+                    _emptyLabel.text = @"No comments available for this Short.";
+                }
+            };
+            [arr addObject:[[wb copy] autorelease]];
+            joinedInflight = YES;
+        }
+    }
+    if (joinedInflight) return;
     TRPostInnerTubeEx(@"next", @{ @"videoId": vid }, NO, ^(NSDictionary *nj, NSInteger sc, NSError *err) {
         if (mySeq != _loadSeq) return;
         NSString *tok = nj ? TRFindCommentsToken(nj, 0) : nil;
@@ -16243,22 +16503,47 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
         } @catch (NSException *e) {}
         dispatch_async(dispatch_get_main_queue(), ^{
             if (mySeq != _loadSeq) return;
-            _loading = NO;
-            if (_closed) return;
+            if (_closed) { _loading = NO; return; }
             [_spinner stopAnimating];
             [_continuation release]; _continuation = [nextTok copy];
             if ([cpFound length]) { [_createParams release]; _createParams = [cpFound copy]; }
+            // Sliding-window memory cap (25 comments max): append newly loaded comments and evict oldest from front
+            // while adjusting contentOffset.y so infinite scrolling stays seamless with flat RAM usage.
             [_comments addObjectsFromArray:parsed];
-            NSLog(@"[TubeReplacer] v13 shorts comments: +%lu (total %lu, http %ld, cp=%@)", (unsigned long)[parsed count], (unsigned long)[_comments count], (long)cc, [_createParams length] ? @"yes" : @"no");
+            const NSUInteger kMaxWindow = 25;
+            CGFloat evictedH = 0.0f;
+            CGFloat maxW = MAX(180.0f, _table.bounds.size.width - 74.0f);
+            NSDictionary *attrs = @{ NSFontAttributeName: [UIFont systemFontOfSize:14] };
+            NSUInteger evictedCount = 0;
+            while ([_comments count] > kMaxWindow) {
+                NSDictionary *old = _comments[0];
+                NSString *otxt = old[@"text"] ?: @"";
+                CGRect obox = [otxt boundingRectWithSize:CGSizeMake(maxW, 1200.0f)
+                                                 options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
+                                              attributes:attrs
+                                                 context:nil];
+                evictedH += MAX(64.0f, ceil(obox.size.height) + 54.0f);
+                [_comments removeObjectAtIndex:0];
+                evictedCount++;
+            }
+            NSLog(@"[TubeReplacer] v13 shorts comments: +%lu (evicted %lu, window %lu, next=%@, http %ld, cp=%@)",
+                (unsigned long)[parsed count], (unsigned long)evictedCount, (unsigned long)[_comments count], _continuation ? @"yes" : @"no", (long)cc, [_createParams length] ? @"yes" : @"no");
             if ([_comments count] == 0) {
                 _emptyLabel.text = @"No comments yet.";
             } else {
                 _emptyLabel.text = @"";
                 if ([_titleLabel.text isEqualToString:@"Comments"]) {
-                    _titleLabel.text = [NSString stringWithFormat:@"Comments (%lu%@)", (unsigned long)[_comments count], [_continuation length] ? @"+" : @""];
+                    _titleLabel.text = [NSString stringWithFormat:@"Comments (%@)", [_continuation length] ? @"scroll for more" : [NSString stringWithFormat:@"%lu", (unsigned long)[_comments count]]];
                 }
             }
+            CGPoint prevOff = _table.contentOffset;
             [_table reloadData];
+            if (evictedH > 0.0f) {
+                CGFloat newY = MAX(0.0f, prevOff.y - evictedH);
+                _table.contentOffset = CGPointMake(prevOff.x, newY);
+            }
+            // Clear _loading ONLY after reloadData + contentOffset adjustment to prevent synchronous scrollViewDidScroll: double-fetch!
+            _loading = NO;
         });
     });
 }
@@ -16356,6 +16641,7 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
 
     NSString *avURL = c[@"avatar"];
     if ([avURL hasPrefix:@"//"]) avURL = [@"https:" stringByAppendingString:avURL];
+    av.accessibilityIdentifier = avURL ?: @"";
     UIImage *cached = [avURL length] ? [_avatarCache objectForKey:avURL] : nil;
     av.image = cached;
     if (!cached && [avURL length]) {
@@ -16365,15 +16651,22 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
                                completionHandler:^(NSURLResponse *r, NSData *d, NSError *e) {
             UIImage *img = [d length] > 100 ? [UIImage imageWithData:d] : nil;
             if (!img) return;
-            [_avatarCache setObject:img forKey:uCopy];
+            [_avatarCache setObject:img forKey:uCopy cost:(NSUInteger)[d length]];
             if (!_closed) {
                 UITableViewCell *vis = [_table cellForRowAtIndexPath:ip];
                 UIImageView *vav = (UIImageView *)[vis.contentView viewWithTag:201];
-                if (vav) vav.image = img;
+                if (vav && [vav.accessibilityIdentifier isEqualToString:uCopy]) vav.image = img;
             }
         }];
     }
     return cell;
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (_closed || _loading || ![_continuation length]) return;
+    if (sv.contentOffset.y + sv.bounds.size.height >= sv.contentSize.height - 180.0f && sv.contentSize.height > 100.0f) {
+        [self fetchCommentsContinuation:_continuation];
+    }
 }
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
@@ -16398,6 +16691,7 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
     AVPlayerLayer *_playerLayer;
     id _endObserver;
     NSTimer *_progressTimer;
+    UIView *_progressTrack;
     UIView *_progressBar;
     NSInteger _currentIndex;
     NSInteger _activePlayerIndex;
@@ -16405,8 +16699,12 @@ static void TRV13ExtractCommentsFromJSON(NSDictionary *json, NSMutableArray *out
     BOOL _muted;
     BOOL _pausedByUser;
     BOOL _closed;
+    CGSize _lastLayoutSize;
     NSUInteger _topicIdx;
+    NSString *_seqContinuation;
+    NSString *_seqParams;
     UIButton *_muteBtn;
+    UIButton *_qualityBtn;
     UIButton *_likeBtn;
     UILabel *_likeCountLabel;
     UIButton *_dislikeBtn;
@@ -16554,6 +16852,15 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
         [lines moveToPoint:CGPointMake(7.2f*s, 9.6f*s)]; [lines addLineToPoint:CGPointMake(16.8f*s, 9.6f*s)];
         [lines moveToPoint:CGPointMake(7.2f*s, 13.0f*s)]; [lines addLineToPoint:CGPointMake(13.6f*s, 13.0f*s)];
         [lines stroke];
+    } else if ([kind isEqualToString:@"send"]) {
+        UIBezierPath *p = [UIBezierPath bezierPath];
+        p.lineJoinStyle = kCGLineJoinRound;
+        [p moveToPoint:CGPointMake(3.5f*s, 11.2f*s)];
+        [p addLineToPoint:CGPointMake(20.5f*s, 4.2f*s)];
+        [p addLineToPoint:CGPointMake(14.0f*s, 20.5f*s)];
+        [p addLineToPoint:CGPointMake(11.1f*s, 13.4f*s)];
+        [p closePath];
+        [p fill];
     } else if ([kind isEqualToString:@"share"]) {
         UIBezierPath *p = [UIBezierPath bezierPath];
         p.lineJoinStyle = kCGLineJoinRound; p.lineCapStyle = kCGLineCapRound;
@@ -16652,6 +16959,7 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [_likedIDs release];
     [_dislikedIDs release];
     [_muteBtn release];
+    [_qualityBtn release];
     [_likeBtn release];
     [_likeCountLabel release];
     [_dislikeBtn release];
@@ -16661,8 +16969,11 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [_stateLabel release];
     [_pauseBadge release];
     [_cardFrame release];
+    [_progressTrack release];
     [_progressBar release];
     [_commentsView release];
+    [_seqContinuation release];
+    [_seqParams release];
     [super dealloc];
 }
 
@@ -16687,6 +16998,16 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     _scroll.bounces = YES;
     [self.view addSubview:_scroll];
 
+    // Subtle top vignette gradient so Shorts header / quality pill / close button stay readable on bright frames
+    UIView *topVignette = [[[UIView alloc] initWithFrame:CGRectMake(0, 0, self.view.bounds.size.width, 84)] autorelease];
+    topVignette.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleBottomMargin;
+    topVignette.userInteractionEnabled = NO;
+    CAGradientLayer *tgl = [CAGradientLayer layer];
+    tgl.frame = topVignette.bounds;
+    tgl.colors = @[ (id)[UIColor colorWithWhite:0 alpha:0.62f].CGColor, (id)[UIColor clearColor].CGColor ];
+    [topVignette.layer addSublayer:tgl];
+    [self.view addSubview:topVignette];
+
     // Top bar: crisp vector YouTube Shorts logo + "Shorts" title + Close button
     UIImageView *logoView = [[[UIImageView alloc] initWithFrame:CGRectMake(16, 15, 32, 32)] autorelease];
     logoView.image = TRV13VectorIcon(@"shorts_logo", 32, [UIColor redColor], YES);
@@ -16709,29 +17030,44 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [self.view addSubview:hdr];
     [self.view bringSubviewToFront:hdr];
 
+    void (^styleGlass)(UIButton *, CGFloat) = ^(UIButton *b, CGFloat r) {
+        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.56f];
+        b.layer.cornerRadius = r;
+        b.layer.borderWidth = 0.75f;
+        b.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
+    };
+
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     closeBtn.frame = CGRectMake(self.view.bounds.size.width - 60, 14, 44, 44);
     closeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
-    closeBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55f];
-    closeBtn.layer.cornerRadius = 22;
+    styleGlass(closeBtn, 22);
     [closeBtn setImage:TRV13VectorIcon(@"close", 24, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [closeBtn addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:closeBtn];
 
+    _qualityBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
+    _qualityBtn.frame = CGRectMake(self.view.bounds.size.width - 134, 19, 64, 34);
+    _qualityBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+    styleGlass(_qualityBtn, 17);
+    _qualityBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5f];
+    [_qualityBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [_qualityBtn addTarget:self action:@selector(qualityTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self refreshQualityButton];
+    [self.view addSubview:_qualityBtn];
+
     // Right-side action bar (full modern Shorts stack — all Retina vector icons)
     CGFloat rx = self.view.bounds.size.width - 64;
-    CGFloat ry = self.view.bounds.size.height - 468;
+    CGFloat ry = self.view.bounds.size.height - 486;
 
     _likeBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
     _likeBtn.frame = CGRectMake(rx, ry, 48, 48);
     _likeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    _likeBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    _likeBtn.layer.cornerRadius = 24;
+    styleGlass(_likeBtn, 24);
     [_likeBtn setImage:TRV13VectorIcon(@"heart", 25, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [_likeBtn addTarget:self action:@selector(likeTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_likeBtn];
 
-    _likeCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(rx - 8, ry + 48, 64, 16)];
+    _likeCountLabel = [[UILabel alloc] initWithFrame:CGRectMake(rx - 8, ry + 49, 64, 15)];
     _likeCountLabel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     _likeCountLabel.textAlignment = NSTextAlignmentCenter;
     _likeCountLabel.font = [UIFont boldSystemFontOfSize:11];
@@ -16740,24 +17076,30 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [self.view addSubview:_likeCountLabel];
 
     _dislikeBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-    _dislikeBtn.frame = CGRectMake(rx, ry + 70, 48, 48);
+    _dislikeBtn.frame = CGRectMake(rx, ry + 72, 48, 48);
     _dislikeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    _dislikeBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    _dislikeBtn.layer.cornerRadius = 24;
+    styleGlass(_dislikeBtn, 24);
     [_dislikeBtn setImage:TRV13VectorIcon(@"thumb_down", 24, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [_dislikeBtn addTarget:self action:@selector(dislikeTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_dislikeBtn];
 
+    UILabel *dLbl = [[[UILabel alloc] initWithFrame:CGRectMake(rx - 8, ry + 121, 64, 15)] autorelease];
+    dLbl.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+    dLbl.textAlignment = NSTextAlignmentCenter;
+    dLbl.font = [UIFont boldSystemFontOfSize:11];
+    dLbl.textColor = [UIColor whiteColor];
+    dLbl.text = @"Dislike";
+    [self.view addSubview:dLbl];
+
     _commentBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-    _commentBtn.frame = CGRectMake(rx, ry + 130, 48, 48);
+    _commentBtn.frame = CGRectMake(rx, ry + 144, 48, 48);
     _commentBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    _commentBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    _commentBtn.layer.cornerRadius = 24;
+    styleGlass(_commentBtn, 24);
     [_commentBtn setImage:TRV13VectorIcon(@"comment", 25, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [_commentBtn addTarget:self action:@selector(commentsTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_commentBtn];
 
-    UILabel *cLbl = [[[UILabel alloc] initWithFrame:CGRectMake(rx - 8, ry + 178, 64, 16)] autorelease];
+    UILabel *cLbl = [[[UILabel alloc] initWithFrame:CGRectMake(rx - 8, ry + 193, 64, 15)] autorelease];
     cLbl.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     cLbl.textAlignment = NSTextAlignmentCenter;
     cLbl.font = [UIFont boldSystemFontOfSize:11];
@@ -16766,43 +17108,44 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [self.view addSubview:cLbl];
 
     _shareBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-    _shareBtn.frame = CGRectMake(rx, ry + 200, 48, 48);
+    _shareBtn.frame = CGRectMake(rx, ry + 218, 48, 48);
     _shareBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    _shareBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    _shareBtn.layer.cornerRadius = 24;
+    styleGlass(_shareBtn, 24);
     [_shareBtn setImage:TRV13VectorIcon(@"share", 24, [UIColor whiteColor], YES) forState:UIControlStateNormal];
     [_shareBtn addTarget:self action:@selector(shareTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_shareBtn];
 
     _muteBtn = [[UIButton buttonWithType:UIButtonTypeCustom] retain];
-    _muteBtn.frame = CGRectMake(rx, ry + 260, 48, 48);
+    _muteBtn.frame = CGRectMake(rx, ry + 278, 48, 48);
     _muteBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    _muteBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    _muteBtn.layer.cornerRadius = 24;
+    styleGlass(_muteBtn, 24);
     [_muteBtn setImage:TRV13VectorIcon(@"sound_on", 25, [UIColor whiteColor], YES) forState:UIControlStateNormal];
     [_muteBtn addTarget:self action:@selector(muteTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_muteBtn];
 
     UIButton *prevBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    prevBtn.frame = CGRectMake(rx, ry + 320, 48, 48);
+    prevBtn.frame = CGRectMake(rx, ry + 340, 48, 48);
     prevBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    prevBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    prevBtn.layer.cornerRadius = 24;
+    styleGlass(prevBtn, 24);
     [prevBtn setImage:TRV13VectorIcon(@"up", 24, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [prevBtn addTarget:self action:@selector(prevTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:prevBtn];
 
     UIButton *nextBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    nextBtn.frame = CGRectMake(rx, ry + 380, 48, 48);
+    nextBtn.frame = CGRectMake(rx, ry + 400, 48, 48);
     nextBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
-    nextBtn.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5f];
-    nextBtn.layer.cornerRadius = 24;
+    styleGlass(nextBtn, 24);
     [nextBtn setImage:TRV13VectorIcon(@"down", 24, [UIColor whiteColor], NO) forState:UIControlStateNormal];
     [nextBtn addTarget:self action:@selector(nextTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:nextBtn];
 
-    // Slim YouTube-red playback progress bar along the bottom edge
-    _progressBar = [[UIView alloc] initWithFrame:CGRectMake(0, self.view.bounds.size.height - 3, 0, 3)];
+    // Slim YouTube-red playback progress bar + translucent track along the bottom edge
+    _progressTrack = [[UIView alloc] initWithFrame:CGRectMake(0, self.view.bounds.size.height - 3.5f, 0, 3.5f)];
+    _progressTrack.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.24f];
+    _progressTrack.userInteractionEnabled = NO;
+    [self.view addSubview:_progressTrack];
+
+    _progressBar = [[UIView alloc] initWithFrame:CGRectMake(0, self.view.bounds.size.height - 3.5f, 0, 3.5f)];
     _progressBar.backgroundColor = [UIColor colorWithRed:1.0f green:0.0f blue:0.0f alpha:0.95f];
     _progressBar.userInteractionEnabled = NO;
     [self.view addSubview:_progressBar];
@@ -16842,20 +17185,26 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     _pauseBadge.center = CGPointMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2);
     CGFloat w = self.view.bounds.size.width, h = self.view.bounds.size.height;
     _scroll.contentSize = CGSizeMake(w, MAX(h, h * [_items count]));
-    for (NSNumber *k in _pageViews) {
-        NSInteger idx = [k integerValue];
-        UIView *pv = _pageViews[k];
-        pv.frame = CGRectMake(0, idx * h, w, h);
-        [self layoutPage:pv];
-    }
-    if (_activePlayerIndex >= 0) {
-        UIView *ap = _pageViews[@(_activePlayerIndex)];
-        UIView *media = [ap viewWithTag:100];
-        if (media && _playerLayer) _playerLayer.frame = media.bounds;
-    }
-    if ([_items count] > 0) {
-        CGPoint target = CGPointMake(0, _currentIndex * h);
-        if (fabs(_scroll.contentOffset.y - target.y) > 2) _scroll.contentOffset = target;
+    BOOL sizeChanged = !CGSizeEqualToSize(self.view.bounds.size, _lastLayoutSize);
+    if (sizeChanged) {
+        _lastLayoutSize = self.view.bounds.size;
+        CGRect card = [self shortsCardRectInBounds:self.view.bounds];
+        if (_progressTrack) _progressTrack.frame = CGRectMake(card.origin.x, h - 3.5f, card.size.width, 3.5f);
+        for (NSNumber *k in _pageViews) {
+            NSInteger idx = [k integerValue];
+            UIView *pv = _pageViews[k];
+            pv.frame = CGRectMake(0, idx * h, w, h);
+            [self layoutPage:pv];
+        }
+        if (_activePlayerIndex >= 0) {
+            UIView *ap = _pageViews[@(_activePlayerIndex)];
+            UIView *media = [ap viewWithTag:100];
+            if (media && _playerLayer) _playerLayer.frame = media.bounds;
+        }
+        // Only snap contentOffset when bounds actually changed (e.g. rotation), NEVER during animated Down/Up scrolls!
+        if ([_items count] > 0) {
+            _scroll.contentOffset = CGPointMake(0, _currentIndex * h);
+        }
     }
 }
 
@@ -16872,12 +17221,12 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     UIImageView *thumb = (UIImageView *)[media viewWithTag:101];
     thumb.frame = media.bounds;
     UIView *grad = [media viewWithTag:102];
-    grad.frame = CGRectMake(0, media.bounds.size.height - 150, media.bounds.size.width, 150);
+    grad.frame = CGRectMake(0, media.bounds.size.height - 180, media.bounds.size.width, 180);
     for (CALayer *ly in grad.layer.sublayers) ly.frame = grad.bounds;
     UILabel *title = (UILabel *)[grad viewWithTag:103];
-    title.frame = CGRectMake(16, 48, media.bounds.size.width - 78, 52);
+    title.frame = CGRectMake(16, 76, media.bounds.size.width - 42, 54);
     UILabel *sub = (UILabel *)[grad viewWithTag:104];
-    sub.frame = CGRectMake(16, 102, media.bounds.size.width - 78, 28);
+    sub.frame = CGRectMake(16, 132, media.bounds.size.width - 42, 26);
     if (media && _playerLayer && _playerLayer.superlayer == media.layer) _playerLayer.frame = media.bounds;
 }
 
@@ -16891,7 +17240,8 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     _muted = !_muted;
     if (_player) _player.muted = _muted;
     [_muteBtn setImage:TRV13VectorIcon(_muted ? @"sound_off" : @"sound_on", 25, [UIColor whiteColor], YES) forState:UIControlStateNormal];
-    _muteBtn.backgroundColor = _muted ? [UIColor colorWithRed:0.85f green:0.15f blue:0.15f alpha:0.8f] : [UIColor colorWithWhite:0 alpha:0.5f];
+    _muteBtn.backgroundColor = _muted ? [UIColor colorWithRed:0.85f green:0.15f blue:0.15f alpha:0.85f] : [UIColor colorWithWhite:0 alpha:0.56f];
+    _muteBtn.layer.borderColor = _muted ? [UIColor colorWithRed:1.0f green:0.4f blue:0.4f alpha:0.55f].CGColor : [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
 }
 
 - (void)likeTapped {
@@ -16990,8 +17340,10 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
 }
 
 - (void)updateProgressBar {
+    CGRect card = [self shortsCardRectInBounds:self.view.bounds];
+    _progressTrack.frame = CGRectMake(card.origin.x, self.view.bounds.size.height - 3.5f, card.size.width, 3.5f);
     if (!_player || !_player.currentItem || _closed) {
-        _progressBar.frame = CGRectMake(0, self.view.bounds.size.height - 3, 0, 3);
+        _progressBar.frame = CGRectMake(card.origin.x, self.view.bounds.size.height - 3.5f, 0, 3.5f);
         return;
     }
     CMTime dur = _player.currentItem.duration;
@@ -17000,8 +17352,7 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     double cs = CMTIME_IS_NUMERIC(cur) ? CMTimeGetSeconds(cur) : 0;
     if (ds > 0.1 && isfinite(ds) && isfinite(cs)) {
         CGFloat frac = (CGFloat)MIN(1.0, MAX(0.0, cs / ds));
-        CGRect card = [self shortsCardRectInBounds:self.view.bounds];
-        _progressBar.frame = CGRectMake(card.origin.x, self.view.bounds.size.height - 3, floor(card.size.width * frac), 3);
+        _progressBar.frame = CGRectMake(card.origin.x, self.view.bounds.size.height - 3.5f, floor(card.size.width * frac), 3.5f);
     }
 }
 
@@ -17017,8 +17368,33 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
 
 - (void)scrollToIndex:(NSInteger)idx {
     CGFloat h = _scroll.bounds.size.height;
-    if (h < 10) return;
+    if (h < 10 || idx < 0 || idx >= (NSInteger)[_items count]) return;
+    [self ensurePageAtIndex:idx];
     [_scroll setContentOffset:CGPointMake(0, idx * h) animated:YES];
+}
+
+- (void)refreshQualityButton {
+    NSInteger q = [[NSUserDefaults standardUserDefaults] integerForKey:@"TRV13ShortsQuality"];
+    NSString *lbl = (q > 0) ? [NSString stringWithFormat:@"%ldp", (long)q] : @"Auto";
+    [_qualityBtn setTitle:lbl forState:UIControlStateNormal];
+}
+
+- (void)qualityTapped {
+    NSInteger cur = [[NSUserDefaults standardUserDefaults] integerForKey:@"TRV13ShortsQuality"];
+    NSInteger next = 0;
+    if (cur == 0) next = 1080;
+    else if (cur == 1080) next = 720;
+    else if (cur == 720) next = 480;
+    else if (cur == 480) next = 360;
+    else next = 0;
+    [[NSUserDefaults standardUserDefaults] setInteger:next forKey:@"TRV13ShortsQuality"];
+    [self refreshQualityButton];
+    NSLog(@"[TubeReplacer] v13 shorts quality set to %@", next > 0 ? [NSString stringWithFormat:@"%ldp", (long)next] : @"Auto");
+    [_streamURLs removeAllObjects];
+    [_prewarmedAssets removeAllObjects];
+    [_resolving removeAllObjects];
+    [self teardownPlayer];
+    [self resolveStreamForIndex:_currentIndex playWhenReady:YES];
 }
 
 - (void)tapMedia:(UITapGestureRecognizer *)gr {
@@ -17052,7 +17428,7 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
             NSUInteger added0 = 0;
             for (NSDictionary *it in cachedPersonal) {
                 NSString *vid = it[@"videoId"];
-                if (![vid length] || [_seenIDs containsObject:vid]) continue;
+                if (![vid length] || [_seenIDs containsObject:vid] || TRV13IsShortWatched(vid)) continue;
                 [_seenIDs addObject:vid];
                 [_items addObject:it];
                 added0++;
@@ -17110,12 +17486,96 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
             NSUInteger before = [_items count];
             for (NSDictionary *it in added) {
                 NSString *vid = it[@"videoId"];
-                if (![vid length] || [_seenIDs containsObject:vid]) continue;
+                if (![vid length] || [_seenIDs containsObject:vid] || TRV13IsShortWatched(vid)) continue;
                 [_seenIDs addObject:vid];
                 [_items addObject:it];
             }
             NSUInteger delta = [_items count] - before;
             NSLog(@"[TubeReplacer] v13 shorts player (%@): +%lu short(s) (total %lu, http %ld)", src, (unsigned long)delta, (unsigned long)[_items count], (long)sc);
+            CGFloat w = _scroll.bounds.size.width, h = _scroll.bounds.size.height;
+            _scroll.contentSize = CGSizeMake(w, MAX(h, h * [_items count]));
+            if (before == 0 && [_items count] > 0) {
+                _stateLabel.text = @"";
+                [self activateIndex:0];
+            } else if ([_items count] > 0) {
+                _stateLabel.text = @"";
+                [self preloadAroundIndex:_currentIndex];
+            }
+            if (after) after(delta);
+        });
+    };
+    void (^extractSeqParams)(id) = ^(id j) {
+        if (!j || [_seqParams length]) return;
+        @try {
+            NSMutableArray *eps = [NSMutableArray array];
+            TRCollectKey(j, @"reelWatchEndpoint", eps, 0);
+            for (NSDictionary *ep in eps) {
+                if (![ep isKindOfClass:[NSDictionary class]]) continue;
+                NSString *sp = ep[@"sequenceParams"];
+                if ([sp isKindOfClass:[NSString class]] && [sp length] && ![sp hasPrefix:@"trseq:"]) {
+                    [_seqParams release];
+                    _seqParams = [sp copy];
+                    return;
+                }
+            }
+        } @catch (NSException *e) {}
+    };
+    void (^ingestSeqJSON)(id, NSInteger, void (^)(NSUInteger)) = ^(id rj, NSInteger rc, void (^after)(NSUInteger)) {
+        NSMutableArray *added = [NSMutableArray array];
+        NSString *nextCont = nil;
+        @try {
+            if ([rj isKindOfClass:[NSDictionary class]]) {
+                static BOOL sLoggedSeqKeys = NO;
+                if (!sLoggedSeqKeys) {
+                    sLoggedSeqKeys = YES;
+                    NSLog(@"[TubeReplacer] v13 shorts seq keys: %@", [[rj allKeys] componentsJoinedByString:@","]);
+                }
+                NSString *c = rj[@"continuation"];
+                if (![c isKindOfClass:[NSString class]] || ![c length]) c = rj[@"sequenceContinuation"];
+                if (![c isKindOfClass:[NSString class]] || ![c length]) c = TRDig(rj, @[@"continuationEndpoint", @"continuationCommand", @"token"]);
+                if (![c isKindOfClass:[NSString class]] || ![c length]) c = TRV13FindNextCommentsCont(rj);
+                if ([c isKindOfClass:[NSString class]] && [c length]) nextCont = c;
+                NSArray *ents = rj[@"entries"];
+                if ([ents isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *ent in ents) {
+                        if (![ent isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *ep = TRDig(ent, @[@"command", @"reelWatchEndpoint"]);
+                        if (![ep isKindOfClass:[NSDictionary class]]) continue;
+                        NSString *vid = ep[@"videoId"];
+                        if (![vid isKindOfClass:[NSString class]] || [vid length] != 11) continue;
+                        NSDictionary *hdr = TRFindKey(ep, @"reelPlayerHeaderRenderer", 0);
+                        NSString *t = [hdr isKindOfClass:[NSDictionary class]] ? TRTextOf(hdr[@"reelTitleText"]) : nil;
+                        NSString *vw = [hdr isKindOfClass:[NSDictionary class]] ? TRTextOf(hdr[@"viewCountText"]) : nil;
+                        if (![t length]) t = TRDig(ent, @[@"overlayMetadata", @"primaryText", @"content"]);
+                        if (![vw length]) vw = TRDig(ent, @[@"overlayMetadata", @"secondaryText", @"content"]);
+                        [added addObject:@{
+                            @"videoId": vid,
+                            @"title": [t length] ? t : @"YouTube Short",
+                            @"views": [vw length] ? vw : @""
+                        }];
+                    }
+                }
+            }
+        } @catch (NSException *e) {}
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (_closed) { _fetchingMore = NO; return; }
+            if ([nextCont length] && ![nextCont isEqualToString:_seqContinuation ?: @""]) {
+                [_seqContinuation release];
+                _seqContinuation = [nextCont copy];
+            } else if (![nextCont length]) {
+                [_seqContinuation release];
+                _seqContinuation = nil;
+            }
+            NSUInteger before = [_items count];
+            for (NSDictionary *it in added) {
+                NSString *vid = it[@"videoId"];
+                if (![vid length] || [_seenIDs containsObject:vid] || TRV13IsShortWatched(vid)) continue;
+                [_seenIDs addObject:vid];
+                [_items addObject:it];
+            }
+            NSUInteger delta = [_items count] - before;
+            NSLog(@"[TubeReplacer] v13 shorts seq: +%lu fresh (raw %lu, cont=%@, total %lu, http %ld)",
+                (unsigned long)delta, (unsigned long)[added count], _seqContinuation ? @"yes" : @"no", (unsigned long)[_items count], (long)rc);
             CGFloat w = _scroll.bounds.size.width, h = _scroll.bounds.size.height;
             _scroll.contentSize = CGSizeMake(w, MAX(h, h * [_items count]));
             if (before == 0 && [_items count] > 0) {
@@ -17143,15 +17603,36 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
             });
         });
     };
-    // First try signed-in personalized FEwhat_to_watch Shorts shelf, then signed-in search
+    void (^fetchSeqNext)(NSDictionary *) = ^(NSDictionary *body) {
+        TRPostInnerTubeEx(@"reel/reel_watch_sequence", body, NO, ^(NSDictionary *rj, NSInteger rc, NSError *re) {
+            ingestSeqJSON(rj, rc, ^(NSUInteger got) {
+                if (got > 0) { _fetchingMore = NO; return; }
+                // If continuation ran dry or returned only already-watched Shorts, seamlessly fall back to search.
+                signedSearchFallback();
+            });
+        });
+    };
+    // Priority 1: real YouTube infinite Shorts sequence continuation!
+    if ([_seqContinuation length]) {
+        fetchSeqNext(@{ @"continuation": [[_seqContinuation copy] autorelease] });
+        return;
+    }
+    // Priority 2: seed from signed-in FEwhat_to_watch Shorts shelf + grab real sequenceParams for infinite doomscrolling.
     if (_topicIdx == 0) {
         _topicIdx++;
         TRPostInnerTubeEx(@"browse", @{ @"browseId": @"FEwhat_to_watch" }, NO, ^(NSDictionary *hj, NSInteger hc, NSError *he) {
+            extractSeqParams(hj);
             ingestShortsJSON(hj, hc, @"home_personal", ^(NSUInteger got) {
+                if ([_seqParams length]) {
+                    fetchSeqNext(@{ @"sequenceParams": [[_seqParams copy] autorelease] });
+                    return;
+                }
                 if (got >= 4) { _fetchingMore = NO; return; }
                 signedSearchFallback();
             });
         });
+    } else if ([_seqParams length]) {
+        fetchSeqNext(@{ @"sequenceParams": [[_seqParams copy] autorelease] });
     } else {
         signedSearchFallback();
     }
@@ -17190,7 +17671,8 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     grad.tag = 102;
     grad.userInteractionEnabled = NO;
     CAGradientLayer *gl = [CAGradientLayer layer];
-    gl.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor colorWithWhite:0 alpha:0.8f].CGColor ];
+    gl.colors = @[ (id)[UIColor clearColor].CGColor, (id)[UIColor colorWithWhite:0 alpha:0.45f].CGColor, (id)[UIColor colorWithWhite:0 alpha:0.86f].CGColor ];
+    gl.locations = @[ @0.0, @0.48, @1.0 ];
     [grad.layer addSublayer:gl];
     [media addSubview:grad];
 
@@ -17235,7 +17717,7 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
 
 - (void)teardownPlayer {
     if (_progressTimer) { [_progressTimer invalidate]; _progressTimer = nil; }
-    if (_progressBar) _progressBar.frame = CGRectMake(0, self.view.bounds.size.height - 3, 0, 3);
+    if (_progressBar) _progressBar.frame = CGRectMake(0, self.view.bounds.size.height - 3.5f, 0, 3.5f);
     if (_endObserver) { [[NSNotificationCenter defaultCenter] removeObserver:_endObserver]; _endObserver = nil; }
     if (_player) { [_player pause]; [_player release]; _player = nil; }
     if (_playerLayer) { [_playerLayer removeFromSuperlayer]; [_playerLayer release]; _playerLayer = nil; }
@@ -17377,6 +17859,21 @@ static UIImage *TRV13VectorIcon(NSString *kind, CGFloat size, UIColor *color, BO
     [self ensurePageAtIndex:idx];
     [self preloadAroundIndex:idx];
     NSString *vid = _items[idx][@"videoId"];
+    if ([vid length]) {
+        TRV13MarkShortsWatched(@[vid]);
+        // Silently prefetch comments for the active Short right away (0.12s) and next Short (1.0s) so Comments open in 0.0s!
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!_closed && idx == _currentIndex) TRV13PrefetchCommentsForVideoID(vid);
+        });
+        if (idx + 1 < (NSInteger)[_items count]) {
+            NSString *nextVid = _items[idx + 1][@"videoId"];
+            if ([nextVid length]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!_closed && idx == _currentIndex) TRV13PrefetchCommentsForVideoID(nextVid);
+                });
+            }
+        }
+    }
     NSString *cached = _streamURLs[vid];
     if ([cached length]) {
         if (_activePlayerIndex != idx) [self playURL:cached forIndex:idx];
@@ -17501,6 +17998,7 @@ static NSString *gTRV13SelectedTabId = @"FEwhat_to_watch";
 
 // Native horizontal personalized topic chips bar for Home on 13.42.6 iPad (since 13.42.6 drops chipCloudRenderer)
 static const NSInteger kTRV13ChipsBarTag = 0x72C419;
+static const NSInteger kTRV13ChipSkeletonTag = 0x72C420;
 static const CGFloat kTRV13ChipsBarH = 44.0f;
 static char kTRV13OrigTopInsetKey;
 static BOOL TRV13IsDarkColor(UIColor *c) {
@@ -17520,7 +18018,7 @@ static BOOL TRV13IsDarkMode(UIView *hintView) {
         Class psc = NSClassFromString(@"YTPageStyleController");
         if ([psc respondsToSelector:@selector(pageStyle)]) {
             long ps = ((long (*)(id, SEL))objc_msgSend)(psc, @selector(pageStyle));
-            if (ps == 1) return YES;
+            return (ps == 1);
         }
     } @catch (NSException *e) {}
     UIView *v = hintView;
@@ -17530,7 +18028,88 @@ static BOOL TRV13IsDarkMode(UIView *hintView) {
     }
     return NO;
 }
+static NSCache *TRV13ChipModelCache(void) {
+    static NSCache *c = nil;
+    if (!c) { c = [[NSCache alloc] init]; c.countLimit = 8; }
+    return c;
+}
+static NSMutableDictionary *TRV13ChipModelTimes(void) {
+    static NSMutableDictionary *d = nil;
+    if (!d) d = [[NSMutableDictionary alloc] init];
+    return d;
+}
 static NSUInteger gTRV13DirectChipSeq = 0;
+static void TRV13HideChipSkeleton(UIView *host) {
+    if (!host) return;
+    UIView *sk = [host viewWithTag:kTRV13ChipSkeletonTag];
+    if (!sk) return;
+    [UIView animateWithDuration:0.16 animations:^{
+        sk.alpha = 0.0f;
+    } completion:^(BOOL done) {
+        if (done) [sk removeFromSuperview];
+    }];
+}
+static void TRV13ShowChipSkeleton(UIView *bar) {
+    UIView *host = bar.superview;
+    if (!host) return;
+    UIView *old = [host viewWithTag:kTRV13ChipSkeletonTag];
+    if (old) { [old.layer removeAllAnimations]; [old removeFromSuperview]; }
+    CGFloat topY = CGRectGetMaxY(bar.frame);
+    CGFloat w = host.bounds.size.width;
+    CGFloat h = MAX(100.0f, host.bounds.size.height - topY);
+    BOOL dark = TRV13IsDarkMode(host);
+    UIView *sk = [[[UIView alloc] initWithFrame:CGRectMake(0, topY, w, h)] autorelease];
+    sk.tag = kTRV13ChipSkeletonTag;
+    sk.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    sk.backgroundColor = dark ? [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f] : [UIColor whiteColor];
+    sk.userInteractionEnabled = YES;
+
+    UIColor *blockCol = dark ? [UIColor colorWithWhite:1.0f alpha:0.09f] : [UIColor colorWithWhite:0.0f alpha:0.08f];
+    UIColor *divCol = dark ? [UIColor colorWithWhite:1.0f alpha:0.07f] : [UIColor colorWithWhite:0.0f alpha:0.06f];
+    UIView *pulseWrap = [[[UIView alloc] initWithFrame:sk.bounds] autorelease];
+    pulseWrap.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [sk addSubview:pulseWrap];
+
+    int rows = (int)ceil(h / 180.0f) + 1;
+    if (rows > 5) rows = 5;
+    for (int i = 0; i < rows; i++) {
+        CGFloat y = i * 180.0f;
+        UIView *thumb = [[[UIView alloc] initWithFrame:CGRectMake(16, y + 8, 292, 164)] autorelease];
+        thumb.backgroundColor = blockCol;
+        thumb.layer.cornerRadius = 8.0f;
+        [pulseWrap addSubview:thumb];
+
+        CGFloat tw = MIN(MAX(180.0f, w - 420.0f), (i % 2 == 0) ? 520.0f : 420.0f);
+        UIView *t1 = [[[UIView alloc] initWithFrame:CGRectMake(324, y + 18, tw, 18)] autorelease];
+        t1.backgroundColor = blockCol;
+        t1.layer.cornerRadius = 5.0f;
+        [pulseWrap addSubview:t1];
+
+        UIView *t2 = [[[UIView alloc] initWithFrame:CGRectMake(324, y + 46, 210, 14)] autorelease];
+        t2.backgroundColor = blockCol;
+        t2.layer.cornerRadius = 4.0f;
+        [pulseWrap addSubview:t2];
+
+        UIView *av = [[[UIView alloc] initWithFrame:CGRectMake(324, y + 74, 36, 36)] autorelease];
+        av.backgroundColor = blockCol;
+        av.layer.cornerRadius = 18.0f;
+        [pulseWrap addSubview:av];
+
+        UIView *ch = [[[UIView alloc] initWithFrame:CGRectMake(370, y + 84, 150, 14)] autorelease];
+        ch.backgroundColor = blockCol;
+        ch.layer.cornerRadius = 4.0f;
+        [pulseWrap addSubview:ch];
+
+        UIView *dv = [[[UIView alloc] initWithFrame:CGRectMake(16, y + 179.5f, MAX(100.0f, w - 32.0f), 0.5f)] autorelease];
+        dv.backgroundColor = divCol;
+        [sk addSubview:dv];
+    }
+    [host addSubview:sk];
+    if ([host.subviews lastObject] != bar) [host bringSubviewToFront:bar];
+    [UIView animateWithDuration:0.65 delay:0 options:(UIViewAnimationOptionRepeat | UIViewAnimationOptionAutoreverse | UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionAllowUserInteraction) animations:^{
+        pulseWrap.alpha = 0.45f;
+    } completion:nil];
+}
 @interface TRV13HomeChipsBar : UIScrollView {
     BOOL _appliedDark;
     BOOL _hasAppliedTheme;
@@ -17574,17 +18153,18 @@ static void TRV13NotifyChipsUpdated(void) {
     _appliedDark = dark;
     _hasAppliedTheme = YES;
     NSLog(@"[TubeReplacer] 13.x home chips theme: %@", dark ? @"DARK" : @"LIGHT");
-    self.backgroundColor = dark ? [UIColor colorWithRed:0.13f green:0.13f blue:0.13f alpha:1.0f]
+    self.backgroundColor = dark ? [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f]
                                 : [UIColor whiteColor];
     UIView *sep = [self viewWithTag:0x5E9];
     if (sep) {
-        sep.backgroundColor = dark ? [UIColor colorWithWhite:1.0f alpha:0.14f]
+        sep.backgroundColor = dark ? [UIColor colorWithWhite:1.0f alpha:0.10f]
                                    : [UIColor colorWithWhite:0.88f alpha:1.0f];
     }
     [self updateSelectionUI];
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self applyThemeIfNeeded];
     UIView *sep = [self viewWithTag:0x5E9];
     if (sep) {
         CGFloat w = MAX(self.bounds.size.width, self.contentSize.width);
@@ -17600,24 +18180,23 @@ static void TRV13NotifyChipsUpdated(void) {
         if (sv.tag != 0x5E9) [sv removeFromSuperview];
     }
     if (![items count]) { self.hidden = YES; return; }
-    CGFloat x = 12.0f;
-    UIFont *font = [UIFont systemFontOfSize:13.0f];
+    CGFloat x = 16.0f;
+    UIFont *font = [UIFont systemFontOfSize:13.5f weight:UIFontWeightMedium];
     for (NSUInteger i = 0; i < [items count]; i++) {
         NSDictionary *it = items[i];
         NSString *title = it[@"title"];
         if (![title length]) continue;
         CGSize sz = [title sizeWithAttributes:@{ NSFontAttributeName: font }];
-        CGFloat bw = ceil(sz.width) + 26.0f;
+        CGFloat bw = ceil(sz.width) + 28.0f;
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
         btn.frame = CGRectMake(x, 7.0f, bw, 30.0f);
         btn.tag = 1000 + (NSInteger)i;
         btn.titleLabel.font = font;
         btn.layer.cornerRadius = 15.0f;
-        btn.layer.masksToBounds = YES;
         [btn setTitle:title forState:UIControlStateNormal];
         [btn addTarget:self action:@selector(chipTapped:) forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:btn];
-        x += bw + 8.0f;
+        x += bw + 10.0f;
     }
     self.contentSize = CGSizeMake(x + 4.0f, kTRV13ChipsBarH);
     _hasAppliedTheme = NO;
@@ -17639,15 +18218,20 @@ static void TRV13NotifyChipsUpdated(void) {
         UIButton *btn = (UIButton *)sv;
         if (dark) {
             btn.backgroundColor = sel ? [UIColor colorWithWhite:0.95f alpha:1.0f]
-                                      : [UIColor colorWithWhite:1.0f alpha:0.14f];
-            [btn setTitleColor:(sel ? [UIColor colorWithWhite:0.06f alpha:1.0f] : [UIColor colorWithWhite:0.96f alpha:1.0f])
+                                      : [UIColor colorWithWhite:1.0f alpha:0.10f];
+            btn.layer.borderWidth = sel ? 0.0f : 0.75f;
+            btn.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.14f].CGColor;
+            [btn setTitleColor:(sel ? [UIColor colorWithWhite:0.06f alpha:1.0f] : [UIColor colorWithWhite:0.95f alpha:1.0f])
                       forState:UIControlStateNormal];
         } else {
             btn.backgroundColor = sel ? [UIColor colorWithRed:0.06f green:0.06f blue:0.06f alpha:1.0f]
                                       : [UIColor colorWithWhite:0.94f alpha:1.0f];
+            btn.layer.borderWidth = sel ? 0.0f : 0.75f;
+            btn.layer.borderColor = [UIColor colorWithWhite:0.0f alpha:0.08f].CGColor;
             [btn setTitleColor:(sel ? [UIColor whiteColor] : [UIColor colorWithWhite:0.08f alpha:1.0f])
                       forState:UIControlStateNormal];
         }
+        btn.alpha = 1.0f;
     }
 }
 - (void)chipTapped:(UIButton *)sender {
@@ -17663,7 +18247,7 @@ static void TRV13NotifyChipsUpdated(void) {
     static NSTimeInterval sLastChipAt = 0;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     NSString *cmpTok = [tok length] ? tok : kTRChipAllToken;
-    if (sLastChipTok && [sLastChipTok isEqualToString:cmpTok] && (now - sLastChipAt) < 0.35) return;
+    if (sLastChipTok && [sLastChipTok isEqualToString:cmpTok] && (now - sLastChipAt) < 1.5) return;
     [sLastChipTok release]; sLastChipTok = [cmpTok copy];
     sLastChipAt = now;
     [gTRV13ActiveChipTok release];
@@ -17673,8 +18257,6 @@ static void TRV13NotifyChipsUpdated(void) {
 
     UICollectionView *cv = self.targetCV;
     if (!cv) return;
-    UIEdgeInsets ins = cv.contentInset;
-    [cv setContentOffset:CGPointMake(0, -ins.top) animated:NO];
     // Find owning YTSectionListViewController on 13.42.6
     Class slCls = NSClassFromString(@"YTSectionListViewController");
     id slvc = nil;
@@ -17697,8 +18279,40 @@ static void TRV13NotifyChipsUpdated(void) {
             }
         }
     }
+    void (^applyModel)(id, UICollectionView *, id) = ^(id targetVC, UICollectionView *targetCV, id m) {
+        [targetVC performSelector:@selector(loadWithModel:) withObject:m];
+        [targetCV setContentOffset:CGPointMake(0, -targetCV.contentInset.top) animated:NO];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSNumber *origTop = objc_getAssociatedObject(targetCV, &kTRV13OrigTopInsetKey);
+            if (origTop) {
+                CGFloat wantTop = [origTop floatValue] + kTRV13ChipsBarH;
+                UIEdgeInsets ins = targetCV.contentInset;
+                if (fabs(ins.top - wantTop) > 1.0f) { ins.top = wantTop; targetCV.contentInset = ins; }
+                UIEdgeInsets sind = targetCV.scrollIndicatorInsets;
+                if (fabs(sind.top - wantTop) > 1.0f) { sind.top = wantTop; targetCV.scrollIndicatorInsets = sind; }
+            }
+            [targetCV setContentOffset:CGPointMake(0, -targetCV.contentInset.top) animated:NO];
+        });
+    };
+    // Instant 0.0s switch for recently visited chips (180s TTL)
+    if (slvc && [slvc respondsToSelector:@selector(loadWithModel:)]) {
+        id cachedModel = [TRV13ChipModelCache() objectForKey:cmpTok];
+        NSNumber *ts = nil;
+        @synchronized (TRV13ChipModelTimes()) { ts = TRV13ChipModelTimes()[cmpTok]; }
+        if (cachedModel && ts && (now - [ts doubleValue]) < 180.0) {
+            @synchronized ([NSProcessInfo processInfo]) { gTRV13DirectChipSeq++; }
+            NSLog(@"[TubeReplacer] 13.x home chip instant cache hit: %@ (0.00s)", title);
+            TRV13HideChipSkeleton(self.superview);
+            @try { applyModel(slvc, cv, cachedModel); } @catch (NSException *ex) {}
+            return;
+        }
+    }
+    sender.alpha = 0.65f;
+    UIButton *senderRef = [sender retain];
+    // Immediately replace old Home feed visually with a crisp skeleton loading overlay at 0.00s!
+    TRV13ShowChipSkeleton(self);
+    UIView *skHostRef = self.superview ? [self.superview retain] : nil;
     // Primary 13.42.6 path: directly fetch signed-in chip feed & replace the entire Home list via loadWithModel:!
-    // (13.42.6 ignores/appends sectionListContinuation from reloadWithContinuation: instead of replacing page 1.)
     if (slvc && [slvc respondsToSelector:@selector(loadWithModel:)]) {
         NSUInteger mySeq = 0;
         @synchronized ([NSProcessInfo processInfo]) { mySeq = ++gTRV13DirectChipSeq; }
@@ -17707,13 +18321,19 @@ static void TRV13NotifyChipsUpdated(void) {
         id slvcRef = [slvc retain];
         UICollectionView *cvRef = [cv retain];
         NSString *titleCopy = [[title copy] autorelease];
+        NSString *cacheKeyCopy = [[cmpTok copy] autorelease];
+        NSTimeInterval t0 = [NSDate timeIntervalSinceReferenceDate];
         NSLog(@"[TubeReplacer] 13.x home chip: fetching %@ directly (seq #%lu)", titleCopy, (unsigned long)mySeq);
         TRPostInnerTube(@"browse", reqBody, ^(NSDictionary *j, NSInteger code, NSError *err) {
+            NSTimeInterval tNet = [NSDate timeIntervalSinceReferenceDate];
             BOOL stale = NO;
             @synchronized ([NSProcessInfo processInfo]) { stale = (mySeq != gTRV13DirectChipSeq); }
             if (stale || !j || code >= 400) {
                 NSLog(@"[TubeReplacer] 13.x home chip: %@ seq #%lu (http=%ld)", stale ? @"dropped stale" : @"failed", (unsigned long)mySeq, (long)code);
-                dispatch_async(dispatch_get_main_queue(), ^{ [slvcRef release]; [cvRef release]; });
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!stale) TRV13HideChipSkeleton(skHostRef);
+                    senderRef.alpha = 1.0f; [senderRef release]; [slvcRef release]; [cvRef release]; [skHostRef release];
+                });
                 return;
             }
             @try {
@@ -17725,7 +18345,8 @@ static void TRV13NotifyChipsUpdated(void) {
                         if ([it isKindOfClass:[NSArray class]] && [it count] > [items count]) items = it;
                     }
                     if ([items count]) {
-                        wrapped = @{ @"contents": @{ @"twoColumnBrowseResultsRenderer": @{ @"tabs": @[ @{ @"tabRenderer": @{ @"selected": @YES, @"content": @{ @"richGridRenderer": @{ @"contents": items } } } } ] } } };
+                        NSArray *trimmed = [items count] > 16 ? [items subarrayWithRange:NSMakeRange(0, 16)] : items;
+                        wrapped = @{ @"contents": @{ @"twoColumnBrowseResultsRenderer": @{ @"tabs": @[ @{ @"tabRenderer": @{ @"selected": @YES, @"content": @{ @"richGridRenderer": @{ @"contents": trimmed } } } } ] } } };
                     }
                 }
                 NSDictionary *norm = TRNormalizeResponse(wrapped);
@@ -17734,9 +18355,9 @@ static void TRV13NotifyChipsUpdated(void) {
                     NSArray *secs = slr[@"contents"];
                     if ([secs isKindOfClass:[NSArray class]] && [secs count] == 1 && [secs[0] isKindOfClass:[NSDictionary class]]) {
                         NSArray *its = TRDig(secs[0], @[@"itemSectionRenderer", @"contents"]);
-                        if ([its isKindOfClass:[NSArray class]] && [its count] > 24) {
+                        if ([its isKindOfClass:[NSArray class]] && [its count] > 16) {
                             NSMutableDictionary *isM = [[secs[0][@"itemSectionRenderer"] mutableCopy] autorelease];
-                            isM[@"contents"] = [its subarrayWithRange:NSMakeRange(0, 24)];
+                            isM[@"contents"] = [its subarrayWithRange:NSMakeRange(0, 16)];
                             NSMutableDictionary *slM = [[slr mutableCopy] autorelease];
                             slM[@"contents"] = @[ @{ @"itemSectionRenderer": isM } ];
                             slr = slM;
@@ -17753,34 +18374,26 @@ static void TRV13NotifyChipsUpdated(void) {
                             model = [slrCls performSelector:@selector(parseFromData:) withObject:protoBytes];
                         }
                     }
+                    NSTimeInterval tDone = [NSDate timeIntervalSinceReferenceDate];
                     if (model) {
-                        NSLog(@"[TubeReplacer] 13.x home chip: applying %@ via [%@ loadWithModel:] (seq #%lu)", titleCopy, NSStringFromClass([slvcRef class]), (unsigned long)mySeq);
+                        [TRV13ChipModelCache() setObject:model forKey:cacheKeyCopy];
+                        @synchronized (TRV13ChipModelTimes()) { TRV13ChipModelTimes()[cacheKeyCopy] = @(tDone); }
+                        NSLog(@"[TubeReplacer] 13.x home chip: applying %@ (net=%.2fs parse=%.2fs total=%.2fs seq #%lu)",
+                            titleCopy, tNet - t0, tDone - tNet, tDone - t0, (unsigned long)mySeq);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             @try {
-                                [slvcRef performSelector:@selector(loadWithModel:) withObject:model];
-                                [cvRef setContentOffset:CGPointMake(0, -cvRef.contentInset.top) animated:NO];
-                                dispatch_async(dispatch_get_main_queue(), ^{
-                                    NSNumber *origTop = objc_getAssociatedObject(cvRef, &kTRV13OrigTopInsetKey);
-                                    if (origTop) {
-                                        CGFloat wantTop = [origTop floatValue] + kTRV13ChipsBarH;
-                                        UIEdgeInsets ins = cvRef.contentInset;
-                                        if (fabs(ins.top - wantTop) > 1.0f) {
-                                            ins.top = wantTop;
-                                            cvRef.contentInset = ins;
-                                        }
-                                        UIEdgeInsets sind = cvRef.scrollIndicatorInsets;
-                                        if (fabs(sind.top - wantTop) > 1.0f) {
-                                            sind.top = wantTop;
-                                            cvRef.scrollIndicatorInsets = sind;
-                                        }
-                                    }
-                                    [cvRef setContentOffset:CGPointMake(0, -cvRef.contentInset.top) animated:NO];
-                                });
+                                applyModel(slvcRef, cvRef, model);
                             } @catch (NSException *ex) {
                                 NSLog(@"[TubeReplacer] 13.x home chip loadWithModel error: %@", ex);
                             }
+                            BOOL stillLatest = NO;
+                            @synchronized ([NSProcessInfo processInfo]) { stillLatest = (mySeq == gTRV13DirectChipSeq); }
+                            if (stillLatest) TRV13HideChipSkeleton(skHostRef);
                             [slvcRef release];
                             [cvRef release];
+                            [skHostRef release];
+                            senderRef.alpha = 1.0f;
+                            [senderRef release];
                         });
                         return;
                     }
@@ -17789,10 +18402,17 @@ static void TRV13NotifyChipsUpdated(void) {
             } @catch (NSException *ex) {
                 NSLog(@"[TubeReplacer] 13.x home chip error: %@", ex);
             }
-            dispatch_async(dispatch_get_main_queue(), ^{ [slvcRef release]; [cvRef release]; });
+            dispatch_async(dispatch_get_main_queue(), ^{
+                TRV13HideChipSkeleton(skHostRef);
+                senderRef.alpha = 1.0f; [senderRef release]; [slvcRef release]; [cvRef release]; [skHostRef release];
+            });
         });
         return;
     }
+    TRV13HideChipSkeleton(skHostRef);
+    [skHostRef release];
+    senderRef.alpha = 1.0f;
+    [senderRef release];
     // Fallback: YTSectionListViewController -reloadWithContinuation:
     NSString *reloadTok = [gTRV13ActiveChipTok length] ? gTRV13ActiveChipTok : kTRChipAllToken;
     Class rcCls = NSClassFromString(@"YTIReloadContinuationData");
@@ -18037,42 +18657,297 @@ static void TRV13ApplyLikeTint(UIView *v, BOOL on) {
 }
 %end
 
+%hook YTTopbarMenuButton
+- (void)layoutSubviews {
+    %orig;
+    if (majorVersion() != 13 || !TRIsPad()) return;
+    @try {
+        UIView *me = (UIView *)self;
+        static UIImage *gTopAvatar = nil;
+        static NSString *gTopAvatarURL = nil;
+        static BOOL gTopAvatarFetching = NO;
+        NSString *u = gTRProfilePhoto;
+        if (![u length]) return;
+        UIImageView *av = (UIImageView *)[me viewWithTag:0x7A90];
+        if (!av) {
+            av = [[[UIImageView alloc] initWithFrame:CGRectMake(8, 8, 24, 24)] autorelease];
+            av.tag = 0x7A90;
+            av.backgroundColor = [UIColor colorWithWhite:0.18f alpha:1.0f];
+            av.layer.borderWidth = 0.75f;
+            av.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.22f].CGColor;
+            av.layer.cornerRadius = 13.0f;
+            av.layer.masksToBounds = YES;
+            av.contentMode = UIViewContentModeScaleAspectFill;
+            av.userInteractionEnabled = NO;
+            [me addSubview:av];
+        }
+        CGRect wantAv = CGRectMake(floor((me.bounds.size.width - 26.0f) / 2.0f), floor((me.bounds.size.height - 26.0f) / 2.0f), 26.0f, 26.0f);
+        if (!CGRectEqualToRect(av.frame, wantAv)) av.frame = wantAv;
+        if ([me.subviews lastObject] != av) [me bringSubviewToFront:av];
+        if (gTopAvatar && [gTopAvatarURL isEqualToString:u]) {
+            if (av.image != gTopAvatar) av.image = gTopAvatar;
+            return;
+        }
+        if (gTopAvatarFetching) return;
+        gTopAvatarFetching = YES;
+        NSString *uCopy = [[u copy] autorelease];
+        UIView *meRef = [me retain];
+        [NSURLConnection sendAsynchronousRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:uCopy] cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:8]
+                                           queue:[NSOperationQueue mainQueue]
+                               completionHandler:^(NSURLResponse *r, NSData *d, NSError *e) {
+            gTopAvatarFetching = NO;
+            UIImage *img = [d length] > 100 ? [UIImage imageWithData:d] : nil;
+            if (img) {
+                [gTopAvatar release]; gTopAvatar = [img retain];
+                [gTopAvatarURL release]; gTopAvatarURL = [uCopy copy];
+                UIImageView *cur = (UIImageView *)[meRef viewWithTag:0x7A90];
+                if (cur) cur.image = gTopAvatar;
+            }
+            [meRef release];
+        }];
+    } @catch (NSException *e) {}
+}
+%end
+
+%hook YTRightNavigationButtons
+- (void)layoutSubviews {
+    %orig;
+    if (majorVersion() != 13 || !TRIsPad()) return;
+    @try {
+        UIView *me = (UIView *)self;
+        static BOOL logged = NO;
+        for (UIView *sv in me.subviews) {
+            NSString *lab = [[sv accessibilityLabel] lowercaseString] ?: @"";
+            NSString *aid = [[sv accessibilityIdentifier] lowercaseString] ?: @"";
+            if (!logged) {
+                NSLog(@"[TubeReplacer] v13 topbar btn: %@ frame=%@ label=\"%@\" id=\"%@\" hidden=%d enabled=%d",
+                    NSStringFromClass([sv class]), NSStringFromCGRect(sv.frame),
+                    sv.accessibilityLabel ?: @"", sv.accessibilityIdentifier ?: @"",
+                    sv.hidden, [sv isKindOfClass:[UIControl class]] ? ((UIControl *)sv).enabled : -1);
+            }
+            // Hide broken Cast/TV button on 13.42.6 iPad so the top bar only shows working controls.
+            if ([lab rangeOfString:@"cast"].location != NSNotFound || [aid rangeOfString:@"cast"].location != NSNotFound ||
+                [lab rangeOfString:@"tv"].location != NSNotFound || [lab rangeOfString:@"connect"].location != NSNotFound) {
+                sv.hidden = YES;
+            }
+        }
+        logged = YES;
+    } @catch (NSException *e) {}
+}
+%end
+
+static UIImage *TRV13ModernYouTubeLogo(BOOL dark) {
+    static UIImage *sDarkLogo = nil;
+    static UIImage *sLightLogo = nil;
+    if (dark && sDarkLogo) return sDarkLogo;
+    if (!dark && sLightLogo) return sLightLogo;
+    CGSize sz = CGSizeMake(122.0f, 34.0f);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    // Modern 2024/2025 YouTube rounded-pill icon (#FF0033) + crisp wordmark
+    CGRect iconRect = CGRectMake(14.0f, 5.5f, 32.0f, 23.0f);
+    UIBezierPath *pill = [UIBezierPath bezierPathWithRoundedRect:iconRect cornerRadius:6.2f];
+    [[UIColor colorWithRed:1.0f green:0.0f blue:0.20f alpha:1.0f] setFill];
+    [pill fill];
+    // Centered crisp play triangle
+    UIBezierPath *tri = [UIBezierPath bezierPath];
+    [tri moveToPoint:CGPointMake(26.6f, 12.1f)];
+    [tri addLineToPoint:CGPointMake(26.6f, 21.9f)];
+    [tri addLineToPoint:CGPointMake(35.3f, 17.0f)];
+    [tri closePath];
+    [[UIColor whiteColor] setFill];
+    [tri fill];
+    // Clean condensed-feel modern wordmark
+    UIColor *txtCol = dark ? [UIColor colorWithWhite:0.97f alpha:1.0f] : [UIColor colorWithWhite:0.06f alpha:1.0f];
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [UIFont systemFontOfSize:18.5f weight:UIFontWeightBold],
+        NSForegroundColorAttributeName: txtCol,
+        NSKernAttributeName: @(-0.75f)
+    };
+    [@"YouTube" drawAtPoint:CGPointMake(51.0f, 5.8f) withAttributes:attrs];
+    UIImage *img = [UIGraphicsGetImageFromCurrentImageContext() imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+    UIGraphicsEndImageContext();
+    if (img) {
+        if (dark) sDarkLogo = [img retain];
+        else sLightLogo = [img retain];
+    }
+    return img;
+}
+static void TRV13UpdateHeaderLogo(UIView *header, BOOL dark) {
+    if (!header) return;
+    for (UIView *sv in header.subviews) {
+        if (![NSStringFromClass([sv class]) isEqualToString:@"YTNavigationBarTitleView"]) continue;
+        for (UIView *c in sv.subviews) {
+            if ([c isKindOfClass:[UIImageView class]]) {
+                UIImageView *iv = (UIImageView *)c;
+                UIImage *logo = TRV13ModernYouTubeLogo(dark);
+                if (logo && iv.image != logo) {
+                    iv.contentMode = UIViewContentModeLeft;
+                    iv.image = logo;
+                }
+            }
+        }
+    }
+}
+static BOOL TRV13IsGreySurface(UIColor *c) {
+    if (!c) return NO;
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if ([c getRed:&r green:&g blue:&b alpha:&a]) {
+        return a > 0.85f && r > 0.08f && r < 0.25f && fabs(r - g) < 0.03f && fabs(g - b) < 0.03f;
+    }
+    CGFloat w = 0;
+    if ([c getWhite:&w alpha:&a]) {
+        return a > 0.85f && w > 0.08f && w < 0.25f;
+    }
+    return NO;
+}
+static char kTRV13HeaderKey;
+%hook YTHeaderView
+- (void)setBackgroundColor:(UIColor *)c {
+    if (majorVersion() == 13 && TRIsPad()) {
+        BOOL dark = TRV13IsDarkMode((UIView *)self);
+        if (dark && TRV13IsGreySurface(c)) {
+            c = [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f];
+        } else if (!dark && c && TRV13IsDarkColor(c)) {
+            c = [UIColor whiteColor];
+        }
+    }
+    %orig(c);
+}
+- (void)layoutSubviews {
+    %orig;
+    if (majorVersion() != 13 || !TRIsPad()) return;
+    @try {
+        UIView *me = (UIView *)self;
+        BOOL dark = TRV13IsDarkMode(me);
+        UIColor *bg = dark ? [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f] : [UIColor whiteColor];
+        if (![me.backgroundColor isEqual:bg]) me.backgroundColor = bg;
+        TRV13UpdateHeaderLogo(me, dark);
+        NSString *hk = [NSString stringWithFormat:@"%.0fx%.0f:%d", me.bounds.size.width, me.bounds.size.height, dark ? 1 : 0];
+        if (![objc_getAssociatedObject(me, &kTRV13HeaderKey) isEqualToString:hk]) {
+            objc_setAssociatedObject(me, &kTRV13HeaderKey, hk, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            for (UIView *sv in me.subviews) {
+                NSString *cn = NSStringFromClass([sv class]);
+                if ([cn isEqualToString:@"YTNavigationBarTitleView"] || [cn isEqualToString:@"MDCButtonBar"]) {
+                    sv.backgroundColor = [UIColor clearColor];
+                }
+            }
+            UIView *sep = [me viewWithTag:0x7A91];
+            if (!sep) {
+                sep = [[[UIView alloc] initWithFrame:CGRectMake(0, me.bounds.size.height - 0.5f, me.bounds.size.width, 0.5f)] autorelease];
+                sep.tag = 0x7A91;
+                sep.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+                sep.userInteractionEnabled = NO;
+                [me addSubview:sep];
+            }
+            sep.frame = CGRectMake(0, me.bounds.size.height - 0.5f, me.bounds.size.width, 0.5f);
+            sep.backgroundColor = dark ? [UIColor colorWithWhite:1.0f alpha:0.08f] : [UIColor colorWithWhite:0.0f alpha:0.08f];
+            if ([me.subviews lastObject] != sep) [me bringSubviewToFront:sep];
+        }
+        if (gTRV13LiveChipsBar) [gTRV13LiveChipsBar applyThemeIfNeeded];
+    } @catch (NSException *e) {}
+}
+%end
+
+static char kTRV13PivotKey;
+%hook YTPivotBarView
+- (void)setBackgroundColor:(UIColor *)c {
+    if (majorVersion() == 13 && TRIsPad()) {
+        BOOL dark = TRV13IsDarkMode((UIView *)self);
+        if (dark && TRV13IsGreySurface(c)) {
+            c = [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f];
+        } else if (!dark && c && TRV13IsDarkColor(c)) {
+            c = [UIColor whiteColor];
+        }
+    }
+    %orig(c);
+}
+- (void)layoutSubviews {
+    %orig;
+    if (majorVersion() != 13 || !TRIsPad()) return;
+    @try {
+        UIView *me = (UIView *)self;
+        BOOL dark = TRV13IsDarkMode(me);
+        UIColor *bg = dark ? [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f] : [UIColor whiteColor];
+        if (![me.backgroundColor isEqual:bg]) me.backgroundColor = bg;
+        for (UIView *sv in me.subviews) {
+            if (sv.frame.size.height <= 1.5f) {
+                UIColor *sc = dark ? [UIColor colorWithWhite:1.0f alpha:0.12f] : [UIColor colorWithWhite:0.0f alpha:0.10f];
+                if (![sv.backgroundColor isEqual:sc]) sv.backgroundColor = sc;
+            } else if (sv.frame.size.height >= 40.0f) {
+                if (![sv.backgroundColor isEqual:bg]) sv.backgroundColor = bg;
+            }
+        }
+        objc_setAssociatedObject(me, &kTRV13PivotKey, dark ? @"D" : @"L", OBJC_ASSOCIATION_COPY_NONATOMIC);
+    } @catch (NSException *e) {}
+}
+%end
+
+%hook YTAsyncCollectionView
+- (void)setBackgroundColor:(UIColor *)c {
+    if (majorVersion() == 13 && TRIsPad()) {
+        BOOL dark = TRV13IsDarkMode((UIView *)self);
+        if (dark && TRV13IsGreySurface(c)) {
+            c = [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f];
+        }
+    }
+    %orig(c);
+}
+%end
+
 %hook YTVariableHeightHeaderView
 - (void)layoutSubviews {
     %orig;
     if (majorVersion() != 13 || !TRIsPad()) return;
     @try {
         UIView *me = (UIView *)self;
-        if (me.bounds.size.width < 600.0f) return;
+        TRV13HomeChipsBar *bar = (TRV13HomeChipsBar *)[me viewWithTag:kTRV13ChipsBarTag];
+        if (me.bounds.size.width < 600.0f) {
+            if (bar) { [bar removeFromSuperview]; }
+            return;
+        }
         // Only attach to the inner YTVariableHeightHeaderView directly owning the feed UICollectionView
         UICollectionView *cv = nil;
         for (UIView *sv in me.subviews) {
             if ([sv isKindOfClass:[UICollectionView class]]) { cv = (UICollectionView *)sv; break; }
         }
         if (!cv) return;
-        // Use selected tab id instead of gTRLastBrowseId (which background FElibrary prefetches overwrite!)
-        // and hide on pushed Search / Channel / Playlist / Watch screens.
-        BOOL onHome = (!gTRV13SelectedTabId || [gTRV13SelectedTabId isEqualToString:@"FEwhat_to_watch"]);
+        // Never attach to narrow side panels (e.g. Watch Replies engagement panel) or non-Home screens.
+        BOOL onHome = (cv.bounds.size.width >= 600.0f) && (!gTRV13SelectedTabId || [gTRV13SelectedTabId isEqualToString:@"FEwhat_to_watch"]);
         if (onHome) {
+            BOOL sawCombo = NO;
+            for (UIView *sv = me; sv; sv = sv.superview) {
+                NSString *scn = NSStringFromClass([sv class]);
+                if ([scn isEqualToString:@"YTHeaderContentComboView"]) { sawCombo = YES; break; }
+                if ([scn rangeOfString:@"EngagementPanel"].location != NSNotFound ||
+                    [scn rangeOfString:@"Replies"].location != NSNotFound ||
+                    [scn rangeOfString:@"Watch"].location != NSNotFound) {
+                    onHome = NO;
+                    break;
+                }
+            }
             UIResponder *resp = cv;
-            for (int ri = 0; ri < 8 && resp; ri++) {
+            for (int ri = 0; ri < 10 && resp && onHome; ri++) {
                 NSString *cn = NSStringFromClass([resp class]);
-                if ([cn rangeOfString:@"Search"].location != NSNotFound ||
+                if ([cn rangeOfString:@"EngagementPanel"].location != NSNotFound ||
+                    [cn rangeOfString:@"Replies"].location != NSNotFound ||
+                    [cn rangeOfString:@"Comment"].location != NSNotFound ||
+                    [cn rangeOfString:@"Search"].location != NSNotFound ||
                     [cn rangeOfString:@"Channel"].location != NSNotFound ||
                     [cn rangeOfString:@"Playlist"].location != NSNotFound ||
+                    [cn rangeOfString:@"Library"].location != NSNotFound ||
                     [cn rangeOfString:@"Watch"].location != NSNotFound) {
                     onHome = NO;
                     break;
                 }
                 resp = [resp nextResponder];
             }
+            if (!sawCombo) onHome = NO;
         }
         NSUInteger chipCount = 0;
         @synchronized ([NSProcessInfo processInfo]) { chipCount = [gTRV13HomeChipItems count]; }
-        TRV13HomeChipsBar *bar = (TRV13HomeChipsBar *)[me viewWithTag:kTRV13ChipsBarTag];
         if (!onHome || chipCount == 0) {
-            if (bar && !bar.hidden) {
-                bar.hidden = YES;
+            if (bar) {
+                [bar removeFromSuperview];
                 NSNumber *origTop = objc_getAssociatedObject(cv, &kTRV13OrigTopInsetKey);
                 if (origTop) {
                     UIEdgeInsets ins = cv.contentInset;
@@ -18099,7 +18974,11 @@ static void TRV13ApplyLikeTint(UIView *v, BOOL on) {
         }
         CGRect want = CGRectMake(0, cv.frame.origin.y, me.bounds.size.width, kTRV13ChipsBarH);
         if (!CGRectEqualToRect(bar.frame, want)) bar.frame = want;
-        [me bringSubviewToFront:bar];
+        if ([me.subviews lastObject] != bar) [me bringSubviewToFront:bar];
+        [bar applyThemeIfNeeded];
+        UIColor *surface = TRV13IsDarkMode(cv) ? [UIColor colorWithRed:0.059f green:0.059f blue:0.059f alpha:1.0f] : [UIColor whiteColor];
+        if (![cv.backgroundColor isEqual:surface]) cv.backgroundColor = surface;
+        if (![me.backgroundColor isEqual:surface]) me.backgroundColor = surface;
         NSNumber *origTop = objc_getAssociatedObject(cv, &kTRV13OrigTopInsetKey);
         if (!origTop) {
             CGFloat baseTop = cv.contentInset.top;

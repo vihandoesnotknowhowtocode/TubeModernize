@@ -1609,19 +1609,35 @@ void TRV13FastShortStream(NSString *videoID, void (^done)(NSDictionary *info)) {
                 return;
             }
             NSArray *vs = TRAdaptiveVideo(j), *as = TRAdaptiveAudio(j);
+            NSInteger wantQ = [[NSUserDefaults standardUserDefaults] integerForKey:@"TRV13ShortsQuality"]; // 0=Auto, else 1080/720/480/360
             NSDictionary *best = nil;
-            int pref[] = { 720, 480, 1080, 360, 240, 144, 0 };
-            for (int pi = 0; pref[pi] && !best; pi++) {
+            if (wantQ > 0) {
                 for (NSDictionary *f in vs) {
-                    if (TRQualityOf(f) == pref[pi]) { best = f; break; }
+                    if (TRQualityOf(f) == wantQ) { best = f; break; }
+                }
+                if (!best) {
+                    int bestH = 0;
+                    for (NSDictionary *f in vs) {
+                        int q = TRQualityOf(f);
+                        if (q <= wantQ && q > bestH) { bestH = q; best = f; }
+                    }
+                }
+            }
+            if (!best) {
+                int pref[] = { 720, 480, 1080, 360, 240, 144, 0 };
+                for (int pi = 0; pref[pi] && !best; pi++) {
+                    for (NSDictionary *f in vs) {
+                        if (TRQualityOf(f) == pref[pi]) { best = f; break; }
+                    }
                 }
             }
             if (!best && [vs count]) best = vs[0];
             NSString *pickedURL = nil;
             int pickedQ = best ? TRQualityOf(best) : 0;
             NSTimeInterval tRemux0 = [NSDate timeIntervalSinceReferenceDate];
-            // Instant path: use visionOS's native Apple CDN HLS manifest directly (0.0s remux instead of 1.8-4.6s local remux!).
-            NSString *directHLS = [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"];
+            // When Auto (wantQ == 0), use visionOS's native HLS manifest directly (0.0s remux).
+            // When the user picks an explicit quality (360p/480p/720p/1080p), remux that exact H.264 stream so the cap is honored.
+            NSString *directHLS = (wantQ == 0) ? [TRJSONUtils stringFromJSON:j keyPath:@"streamingData.hlsManifestUrl"] : nil;
             if ([directHLS length]) {
                 pickedURL = directHLS;
             } else if (best && [as count] && TRAppHasHLS()) {

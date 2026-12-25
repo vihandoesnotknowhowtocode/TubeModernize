@@ -86,7 +86,13 @@ static NSString *TRRemoteTapView(UIView *hit) {
         if ([cur isKindOfClass:[UIControl class]]) {
             UIControl *c = (UIControl *)cur;
             if (c.enabled && [c allTargets].count > 0) {
-                [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+                if ([c respondsToSelector:@selector(isOn)] && [c respondsToSelector:@selector(setOn:animated:)]) {
+                    BOOL wasOn = ((BOOL (*)(id, SEL))objc_msgSend)(c, @selector(isOn));
+                    ((void (*)(id, SEL, BOOL, BOOL))objc_msgSend)(c, @selector(setOn:animated:), !wasOn, YES);
+                    [c sendActionsForControlEvents:UIControlEventValueChanged];
+                } else {
+                    [c sendActionsForControlEvents:UIControlEventTouchUpInside];
+                }
                 return [NSString stringWithFormat:@"control %@ fired", NSStringFromClass([c class])];
             }
         }
